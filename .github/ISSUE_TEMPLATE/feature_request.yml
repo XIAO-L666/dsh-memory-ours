@@ -1,0 +1,38 @@
+name: Feature request
+description: 想要它记得更多 / 说得更准 / 更安静
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先说清楚一件事：这个插件的默认取向是**更少说话**。如果你的需求是「让它把所有东西都记住并每轮注入」，那多半不会被接受——但请照常提，理由比结论重要。
+  - type: dropdown
+    id: area
+    attributes:
+      label: 属于哪一块
+      options:
+        - 写入方式（谁能落笔、怎么审）
+        - 检索（切词 / 打分 / 融合 / 证据门槛）
+        - 注入策略（档位、预算、冷却、去重）
+        - 常驻段（索引 vs 全文、按 topic 展开）
+        - 跨会话 / 跨卡（scope、notify_session）
+        - 其它
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你遇到的具体场景
+      description: 一句话背景 + 一个真实例子（哪个查询、期望召回什么、实际得到什么）
+    validations:
+      required: true
+  - type: textarea
+    id: cost
+    attributes:
+      label: 你估计的代价
+      description: 多注入多少字 / 多跑一次什么 / 多一个依赖？没估算就写「不知道」
+  - type: textarea
+    id: alternative
+    attributes:
+      label: 你考虑过但不选的方案
+      description: 以及为什么——这条最容易被采纳，因为它说明你想过取舍

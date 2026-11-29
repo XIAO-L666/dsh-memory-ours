@@ -1,5 +1,9 @@
 # dsh-memory-ours
 
+[![selftest](https://github.com/XIAO-L666/dsh-memory-ours/actions/workflows/test.yml/badge.svg)](https://github.com/XIAO-L666/dsh-memory-ours/actions/workflows/test.yml)
+[![release](https://img.shields.io/github/v/release/XIAO-L666/dsh-memory-ours)](https://github.com/XIAO-L666/dsh-memory-ours/releases)
+[![license](https://img.shields.io/github/license/XIAO-L666/dsh-memory-ours)](LICENSE)
+
 给 [DeepSeek Harness](https://github.com/deepseek-ai) 用的**结构化长期记忆**插件：记忆不是一段越写越长的 markdown，而是一条条可审、可查、可作废的条目。
 
 > 一句话差别：别人做的是「把记忆写得更全」，这个插件先管「**什么时候不说话**」，再管「说什么」。

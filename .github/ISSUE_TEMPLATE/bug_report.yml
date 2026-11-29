@@ -1,0 +1,55 @@
+name: Bug report
+description: 行为不符预期（该提示没提示、注入了错的条目、工具报错）
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先跑这两条，确认不是环境问题：
+        ```bash
+        node --check src/index.js && node _selftest.mjs
+        ```
+  - type: input
+    id: kernel
+    attributes:
+      label: DSH 内核版本
+      placeholder: 0.2.2-rc.5
+    validations:
+      required: true
+  - type: input
+    id: plugin
+    attributes:
+      label: dsh-memory-ours 版本
+      placeholder: 0.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: layer
+    attributes:
+      label: 出问题的是哪一层
+      options:
+        - 写入（propose / confirm / append / update）
+        - 检索（mem_entries_rank / search / topic）
+        - 注入（mem:recall 的 hint / auto）
+        - 常驻段（mem:core）
+        - 其它
+    validations:
+      required: true
+  - type: textarea
+    id: rank
+    attributes:
+      label: mem_entries_rank 的输出
+      description: 把「命中 / 没命中」那句查询原样贴进来
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: recall-log 的两行
+      description: "$DSH_HOME/soul-md/memory-ours/recall-log.jsonl 里对应时间的 claimed 与 assemble"
+      render: json
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望 vs 实际
+    validations:
+      required: true
