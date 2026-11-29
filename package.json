@@ -1,0 +1,40 @@
+{
+  "name": "dsh-memory-ours",
+  "version": "0.2.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Structured, review-gated long-term memory for DeepSeek Harness: propose/confirm entries, BM25+RRF retrieval, hint/auto injection, and an index-first core prompt section.",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "memory",
+    "plugin"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/XIAO-L666/dsh-memory-ours.git"
+  },
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "_selftest.mjs",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node _selftest.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

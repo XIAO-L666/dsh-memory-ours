@@ -1,0 +1,8 @@
+node_modules/
+*.log
+*.bak
+*.bak-*
+# 记忆数据与运行日志，永远不进仓库
+entries.jsonl
+recall-log.jsonl
+.DS_Store

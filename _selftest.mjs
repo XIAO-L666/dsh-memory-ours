@@ -1,0 +1,264 @@
+// 离线自检：不启动 cordis，只验证「从真实 profile 配置推导 scope」和「按月归集」这两段逻辑。
+// 关键做法：先断言 index.js 里存在完全相同的代码片段（同源），再用同片段跑真实数据。
+// 这样不会出现「测试过了、装进去的是另一份」。
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+
+const SRC = new URL("./src/index.js", import.meta.url);
+const src = await readFile(SRC, "utf8");
+let fails = 0;
+const ok = (cond, msg) => {
+  console.log(`${cond ? "  PASS" : "  FAIL"}  ${msg}`);
+  if (!cond) fails++;
+};
+
+// ── 1. 同源断言：index.js 里必须真的有这几段 ──────────────────
+const mustHave = [
+  `const seg = /name:\\s*['"]?dsh-soul-md['"]?([\\s\\S]*?)(?:\\n-\\s+id:|\\n-\\s+insert:|$)/.exec(raw);`,
+  `const block = /sessions:\\s*(?:\\n([\\s\\S]*?))?(?=\\n\\s{0,4}\\w+:|\\n-\\s|\\s*$)/.exec(seg[1]);`,
+  `const t = /^\\s*(session-[0-9a-zA-Z-]+)\\s*:\\s*(.+?)\\s*$/.exec(line);`,
+  `const scope = await scopeFor(args.scope, exec);`,
+  `name: "mem_entries_timeline",`,
+];
+console.log("1) index.js 同源断言");
+for (const s of mustHave) ok(src.includes(s), `含片段: ${s.slice(0, 46)}…`);
+ok((src.match(/const scope = await scopeFor\(args\.scope, exec\);/g) ?? []).length === 10, "10 个工具走 scopeFor（7 旧 + rank + core 预览 + topic 取原文）");
+ok(src.includes(`const scope = await scopeFor(explicitScope, exec);`), "append 也走 scopeFor（显式 scope 变量，不直读 args）");
+ok(/ctx\.on\("agent\/inbox\/claimed"/.test(src), "注入层挂在 agent/inbox/claimed（装配之前）");
+ok(/name: "mem:recall"/.test(src), "注入通道是 systemPrompt.context 的 mem:recall");
+ok(/e\.status !== "confirmed"/.test(src), "注入只吃 confirmed，pending 进不去");
+ok(/name: "mem:core"/.test(src), "常驻 core 段通道是 systemPrompt.context 的 mem:core");
+ok(/config\?\.injectCore \?\? false/.test(src), "injectCore 默认 false（影子期、不注入）");
+ok(/CORE_TOPIC_ORDER/.test(src), "core 段按 topic 固定顺序渲染（eac-archive 排最后）");
+ok(/e\.status === "confirmed" && !isExpired\(e\)/.test(src), "core 段只吃 confirmed 且未过期");
+// P3（2026-11-29）：core 默认只给索引，正文靠 mem_entries_topic 取
+ok(/coreMode: z\.string\(\)\.default\("index"\)/.test(src), "coreMode 默认 index（不是把全文铺开）");
+ok(/coreRecentPerTopic: z\.number\(\)\.default\(3\)/.test(src), "index 档每主题默认展示最近 3 条");
+ok(/name: "mem_entries_topic",/.test(src), "有按主题取原文的工具 mem_entries_topic");
+ok(/下面(index|是)索引不是全文/.test(src), "索引档的头必须写明「这是索引不是全文」");
+ok(/记忆是按线索重组的/.test(src), "索引档的头点明「记忆按线索重组」这一前提");
+ok(!/sanitizeScope\(args\.scope\)/.test(src), "没有残留直接读 args.scope 的旧写法");
+
+// ── 2. 用合成配置验证 scope 推导（不读本机 profile：发布版必须能独立跑）────
+console.log("2) 从合成 cordis.patch.yml 推导 scope");
+const FIXTURE = [
+  "- id: soul-md",
+  "  name: dsh-soul-md",
+  "  config:",
+  "    cards:",
+  "      ops: |",
+  "        你是运营。",
+  "      tech: |",
+  "        你是技术支持。",
+  "    sessions:",
+  "      session-aaaaaaaa-1111-4111-8111-111111111111: ops",
+  "      session-bbbbbbbb-2222-4222-8222-222222222222: tech",
+  "      session-cccccccc-3333-4333-8333-333333333333: none",
+  '      session-dddddddd-4444-4444-8444-444444444444: "ops"',
+  "    disabledCards:",
+  "      - ops",
+  "- id: some-other-plugin",
+  "  name: something-else",
+].join("\n");
+
+const map = new Map();
+{
+  const seg = /name:\s*['"]?dsh-soul-md['"]?([\s\S]*?)(?:\n-\s+id:|\n-\s+insert:|$)/.exec(FIXTURE);
+  ok(!!seg, "能从 patch 里切出 dsh-soul-md 段");
+  const block = seg && /sessions:\s*(?:\n([\s\S]*?))?(?=\n\s{0,4}\w+:|(?:\n-\s)|\s*$)/.exec(seg[1]);
+  ok(!!(block && block[1]), "能切出 sessions 块");
+  for (const line of (block?.[1] ?? "").split(/\r?\n/)) {
+    const t = /^\s*(session-[0-9a-zA-Z-]+)\s*:\s*(.+?)\s*$/.exec(line);
+    if (!t) continue;
+    const card = t[2].replace(/\s+#.*$/, "").replace(/^["']|["']$/g, "").trim();
+    if (!card || card === "none") continue;
+    map.set(t[1], card);
+  }
+}
+console.log("   映射:", [...map.entries()].map(([k, v]) => `${k.slice(0, 16)}…→${v}`).join(", ") || "(空)");
+ok(map.size === 3, `3 条有效绑定（none 被过滤，实际 ${map.size}）`);
+ok(map.get("session-aaaaaaaa-1111-4111-8111-111111111111") === "ops", "未加引号的卡名解析正确");
+ok(map.get("session-bbbbbbbb-2222-4222-8222-222222222222") === "tech", "第二张卡解析正确");
+ok(map.get('session-dddddddd-4444-4444-8444-444444444444') === "ops", "带引号的卡名会去掉引号");
+ok(!map.has("session-cccccccc-3333-4333-8333-333333333333"), "绑 none 的会话不进映射");
+ok(![...map.values()].includes("none"), "none 绑定已被过滤掉");
+
+// 回落规则
+const scopeFor = async (explicit, sid) => {
+  const e = String(explicit ?? "").trim();
+  if (e) return e;
+  if (sid && map.get(sid)) return map.get(sid);
+  return "global"; // = config.defaultScope
+};
+ok((await scopeFor("", "session-bbbbbbbb-2222-4222-8222-222222222222")) === "tech", "绑卡会话不传 scope → 用卡名（不落 global）");
+ok((await scopeFor("", "session-eeeeeeee-5555-4555-8555-555555555555")) === "global", "未绑卡的会话 → 回落 global（行为不变）");
+ok((await scopeFor("", "")) === "global", "拿不到会话 id → 回落 global");
+ok((await scopeFor("misc-lane", "session-bbbbbbbb-2222-4222-8222-222222222222")) === "misc-lane", "显式 scope 优先");
+
+// ── 3. 按月归集（timeline 的核心）──────────────────────────────
+console.log("3) 按月时间线归集");
+const today = new Date();
+const isExpired = (e) => {
+  if (e.status === "expired" || e.status === "superseded") return true;
+  const s = String(e.expires_after ?? "").trim().toLowerCase();
+  const m = /^(\d+)\s*d$/.exec(s);
+  if (!m) return false;
+  const base = e.date_effective || e.date_spoken;
+  const t = Date.parse(`${base}T00:00:00`);
+  return Number.isNaN(t) ? false : Date.now() > t + Number(m[1]) * 86400000;
+};
+const monthOf = (e) => {
+  const raw = String(e.date_spoken || e.date_effective || "").trim();
+  return /^\d{4}-\d{2}/.test(raw) ? raw.slice(0, 7) : "";
+};
+const fixture = [
+  { id: "a", topic: "tech", status: "confirmed", date_spoken: "2026-10-03", date_effective: "2026-10-03" },
+  { id: "b", topic: "bili", status: "confirmed", date_spoken: "2026-10-21", date_effective: "2026-10-21" },
+  { id: "c", topic: "tech", status: "pending", date_spoken: "2026-11-01", date_effective: "2026-11-01" },
+  { id: "d", topic: "tech", status: "expired", date_spoken: "2026-11-02", date_effective: "2026-11-02" },
+  { id: "e", topic: "misc", status: "confirmed", date_spoken: "", date_effective: "2026-09-15" },
+  { id: "f", topic: "misc", status: "confirmed", date_spoken: "", date_effective: "" },
+];
+const pick = (inc) => fixture.filter((e) => (inc || !isExpired(e)) && monthOf(e) !== "");
+const kept = pick(false).map((e) => e.id);
+ok(!kept.includes("d"), "过期条目默认不计入");
+ok(!kept.includes("f"), "两个日期都空的条目不进时间线");
+ok(kept.includes("e"), "只有 date_effective 的按它归月（2026-09）");
+const byMonth = new Map();
+for (const e of pick(false)) {
+  const m = monthOf(e);
+  byMonth.set(m, (byMonth.get(m) ?? 0) + 1);
+}
+const months = [...byMonth.entries()].sort((a, b) => b[0].localeCompare(a[0]));
+ok(months[0][0] === "2026-11" && months[0][1] === 1, "最近月在最前（11 月 1 条，pending 也算）");
+ok(months.some(([m, n]) => m === "2026-10" && n === 2), "10 月 2 条");
+ok(pick(true).length === kept.length + 1, "include_expired=true 时过期条目回来");
+
+// ── 4. find_source：提词与置信度规则 ───────────────────────────
+console.log("4) find_source 提词 / 置信度");
+const fsMust = [
+  `name: "mem_entries_find_source",`,
+  `const probeTokensOf = (lineText) => {`,
+  `service.filterEvents(session, [{ kind: "text", text: tok }])`,
+  `const numericish = (t) =>\n      /^[0-9][0-9_.\\-]*$/.test(t) || /^(BV|bv|av)[0-9A-Za-z]+$/.test(t) || /^(rpid|bvid|aid|mid|oid|rid)$/i.test(t);`,
+];
+for (const s of fsMust) ok(src.includes(s), `含片段: ${s.slice(0, 40)}…`);
+ok(src.includes("const start = Math.max(0, idx - 8);"), "预览截命中词附近（不截开头，否则工具调用一眼看不出内容）");
+ok(src.includes("elapsedMs: Date.now() - t0"), "返回里带耗时（filterEvents 无缓存，慢要能看见）");
+ok(src.includes("s?.header?.cwd ?? s?.cwd"), "相对路径按会话 cwd 解析（process.cwd() 实测指向 appdata，不可信）");
+ok(src.includes("(tokCount.get(t) ?? 0) <= COMMON_HIT"), "高频词降权（「蓝色大肥」这种命中几十个事件的词不算强证据）");
+ok(src.includes("/message/.test(type) ? 0.6"), "message 类事件加权（同一句话在 message / tool/call / tool/result 里都有）");
+ok(src.includes("Math.abs(p.ms - h.ms) < 60000"), "候选按 60 秒聚簇（别让同一次发言占满 3 个名额）");
+ok(!/find_source[\s\S]{0,4000}?\.ref\s*=/.test(src.split('name: "mem_entries_find_source"')[1] ?? ""), "find_source 段里不写 ref（不自动存 pointer）");
+
+const FS_STOP = new Set(["的", "了", "是", "我", "你", "他", "她", "它", "在", "和", "就", "都", "也", "这", "那", "不", "有", "会", "把", "被", "给", "对", "从", "到", "跟", "与", "而", "还", "又", "很", "一个", "这个", "那个", "我们", "他们", "自己", "什么", "怎么", "因为", "所以", "但是"]);
+const numericish = (t) => /^[0-9][0-9_.\-]*$/.test(t) || /^(BV|bv|av)[0-9A-Za-z]+$/.test(t) || /^(rpid|bvid|aid|mid|oid|rid)$/i.test(t);
+const probeTokensOf = (lineText) => {
+  const s = String(lineText ?? "");
+  const pick = [];
+  const seen = new Set();
+  const add = (t) => {
+    const v = String(t ?? "").trim();
+    if (v.length < 2 || seen.has(v) || FS_STOP.has(v) || pick.length >= 3) return;
+    seen.add(v);
+    pick.push(v);
+  };
+  const nums = (s.match(/[A-Za-z0-9_.-]{3,}/g) ?? []).filter(numericish).sort((a, b) => b.length - a.length);
+  if (nums.length) add(nums[0]);
+  const windows = (s.match(/[\u4e00-\u9fa5]{2,}/g) ?? []).map((seg) => {
+    if (seg.length <= 4) return [seg];
+    const mid = Math.floor((seg.length - 4) / 2);
+    return [...new Set([seg.slice(0, 4), seg.slice(mid, mid + 4), seg.slice(-4)])];
+  });
+  for (let round = 0; round < 3; round++) {
+    for (const ws of windows) {
+      if (pick.length >= 3) break;
+      if (ws[round]) add(ws[round]);
+    }
+  }
+  if (pick.length < 3) {
+    // 测试里也保持同一取舍：不补普通英文短词（噪音大）
+  }
+  return { tokens: pick, numericish };
+};
+const line20 = "省流那句最准：怕的不是 AI 想毁灭人类，是它被派了不可能完成的任务、顺手毁灭人类。";
+const { tokens } = probeTokensOf(line20);
+console.log(`   提词结果: ${tokens.join(" / ")}`);
+ok(src.includes("return { tokens: pick, numericish };"), "源码同样只留 3 个词（filterEvents 无缓存，词多就是多等几秒）");
+ok(tokens.length > 0 && tokens.length <= 3, `提词数量 1–3（实际 ${tokens.length}）`);
+ok(tokens.some((t) => /^[\u4e00-\u9fa5]{4}$/.test(t)), "含 4 字中文块（区分度靠它）");
+ok(new Set(tokens.map((t) => t.slice(0, 2))).size >= 2, "三个词不是全挤在同一段（按段轮转生效）");
+ok(!tokens.includes("的") && !tokens.includes("不是"), "停用词 / 2 字虚词没进候选");
+ok(probeTokensOf("rpid 323320333584 和 BV1WqpS66E7w").tokens.every((t) => numericish(t)), "纯数字/BV 行只出数字型词");
+ok(numericish("BV1WqpS66E7w") && numericish("323320333584") && !numericish("毁灭人类"), "数字型判定：BV/rpid=真，中文=假");
+// 展示措辞（2026-11-08 运营第二轮反馈）：等级词天然像可信度分级，全砍掉，只报计数
+console.log("4b) 展示措辞：不摆等级、警示前置");
+ok(!src.includes("wordMatch") && !src.includes('? "强"') && !src.includes('? "弱"'), "源码里没有 强/中/弱 等级词");
+ok(src.includes("字面命中 ${h.wordCount} 个词"), "改成「字面命中 N 个词（含 M 个高频词）」");
+ok(src.includes("候选 ${i + 1}"), "位次就叫「候选 N」，不叫置信度");
+ok(src.indexOf("都不是已确认出处") > 0 && src.indexOf("都不是已确认出处") < src.indexOf("候选 ${i + 1}"), "警示排在候选列表前面（人会跳过输出尾部）");
+
+// 自指过滤：read 日记产生的 tool-result / 本工具自己的返回，不能当出处
+console.log("5) 自指过滤");
+ok(src.includes("const selfRefOf = (type, text) => {"), "有自指判定函数");
+ok(src.includes("if (text.includes(diaryBase)) return true;"), "带日记文件名 → 判自指");
+ok(src.includes("/mem_entries_find_source|mem_entries_pointer/.test(text)"), "带本工具名 → 判自指（跑一次工具就污染一次）");
+ok(src.includes("filteredSelfRef,"), "自指条数会回报给调用方（不悄悄吞掉）");
+const selfRefOf = (type, text, diaryBase) => {
+  if (!/tool\/(call|result)/.test(type)) return false;
+  if (text.includes(diaryBase)) return true;
+  if (/mem_entries_find_source|mem_entries_pointer/.test(text)) return true;
+  const flat = text.replace(/\s+/g, "");
+  const lineCompact = "省流那句最准：怕的不是 AI 想毁灭人类，是它被派了不可能完成任务、顺手毁灭人类。".replace(/\s+/g, "");
+  return flat.length > 500 && lineCompact.length >= 12 && flat.includes(lineCompact.slice(0, 24));
+};
+ok(selfRefOf("tool/result", '{"diary":"diary-2026-11-06.md","line":20}', "diary-2026-11-06.md") === true, "工具参数里带日记名 → 过滤");
+ok(selfRefOf("tool/result", "已提议 m-xxx … mem_entries_find_source 返回", "diary-2026-11-06.md") === true, "本工具返回被会话记下 → 过滤");
+ok(selfRefOf("assistant/message", "diary-2026-11-06.md 第 20 行写的是…", "diary-2026-11-06.md") === false, "assistant/message 不受影响（她说的话照常可当出处）");
+ok(selfRefOf("tool/result", "短工具结果，不含日记名", "diary-2026-11-06.md") === false, "无关的短 tool-result 不误杀");
+
+// 时间序：出处必然早于日记成文时刻（日记是事后写的）
+console.log("6) 时间序过滤（晚于日记 = 事后转述）");
+ok(src.includes("const late = diaryMtime > 0 && ms > diaryMtime;"), "有「晚于日记成文」判定");
+ok(src.includes("Number(a.late) - Number(b.late) || b.score - a.score"), "排序时转述批次永远排在原始发言后面");
+ok(src.includes('const lateMark = h.late ? "  [晚于日记]" : "";'), "输出里给转述候选打标记");
+ok(src.includes("const st = await stat(file);"), "读日记时同时取 mtime");
+const lateOf = (mtime, eventMs) => mtime > 0 && eventMs > mtime;
+const M = Date.parse("2026-11-06T22:01:00");
+ok(lateOf(M, Date.parse("2026-11-06T13:33:00")) === false, "13:33 的发评论事件 → 早于日记，不是转述");
+ok(lateOf(M, Date.parse("2026-11-08T16:40:00")) === true, "11-08 的转述 → 晚于日记，标转述");
+ok(lateOf(0, Date.parse("2026-11-08T16:40:00")) === false, "拿不到 mtime 时不乱判");
+
+ok(probeTokensOf("   ").tokens.length === 0, "空行/纯标点 → 没有候选词");
+
+// ── 7. P1 打分：BM25-lite + 加权 RRF + 证据门槛 ────────────────
+console.log("7) P1 打分：BM25-lite + 加权 RRF + 证据门槛");
+ok(src.includes("const BM25_K1 = 1.2;") && src.includes("const BM25_B = 0.75;"), "BM25 参数在位（k1=1.2 / b=0.75）");
+ok(src.includes("const RRF_K = 60;") && src.includes("const RRF_W = { bm25: 1.0, topic: 0.6 };"), "RRF 常量在位（k=60；bm25 1.0 / topic 0.6）");
+ok(src.includes("const specificMax = Math.max(1, Math.floor(N * 0.3));"), "证据门槛：够特别的词 = 出现于 ≤30% 条目");
+ok(src.includes("if (!specific.length && !anyTopic) return [];"), "全是泛词时直接不说话（宁缺勿错）");
+ok(src.includes("const termsOf = (text) => {") && src.includes("out.push(seg.slice(i, i + 2));"), "termsOf 与 tokensOf 同一套切词，但保留词频");
+ok(src.includes("bm25 += (idfOf(t) * (f * (BM25_K1 + 1))) / (f + BM25_K1 * (1 - BM25_B + BM25_B * (d.len / avgLen)));"), "BM25 公式（含长度归一）原样在源里");
+ok(src.includes("cur.score += w / (RRF_K + i + 1);"), "RRF 融合：w/(k+rank)");
+ok(src.includes("routes,") && src.includes("matched: r.matched.slice(0, 6),"), "命中带解释字段（走哪一路 / 命中哪些词）");
+ok(src.includes("rrf=${h.score} bm25=${h.bm25}"), "rank 工具把两路分数都印出来");
+ok(!src.includes("probe: {"), "一次性 probe 诊断已删除");
+ok(!src.includes("先用最朴素的词面重合排序"), "旧的重合计数排序已替换");
+
+// ── 8. P2：auto 档 + 同轮去重 + 同 topic 冷却 + 三面可见性 ─────
+console.log("8) P2：auto 档与三面可见性");
+ok(src.includes("if (used + line.length + 1 > budget) break;"), "auto 档按预算逐条塞，塞不下就停");
+ok(src.includes("return text.slice(0, m.maxChars);"), "总长硬顶 maxChars（再多也只到这儿）");
+  ok(src.includes("if (last && st.turn != null && last.turn === st.turn) return \"\";"), "同一轮只注入一次");
+ok(src.includes("const t = topicCooldown.get(`${st.scope}|${h.topic}`);"), "同 scope+同 topic 冷却查表");
+ok(src.includes("for (const h of kept) topicCooldown.set(`${st.scope}|${h.topic}`, now);"), "注入后记账冷却时间");
+ok(src.includes("content: String(r.e.content ?? \"\").slice(0, 160),"), "命中带正文（auto 档要用）");
+ok(src.includes("if (e.status === \"superseded\" || e.status === \"pending\") {"), "superseded/pending 默认从检索里拿掉");
+ok(src.includes("} else if (e.status !== \"confirmed\" && e.status !== \"expired\") {"), "expired 仍可检索（只是不被动注入）");
+ok(src.includes("const pickHits = (st, m, now) => {") && src.includes("const composeRecall = (kept, m) => {"), "挑条目 / 拼文字拆成两个纯函数（可单测）");
+ok(src.includes("mode: m.mode,") && src.includes("kind: \"assemble\","), "assemble 记录里带 mode，能区分 hint / auto");
+
+
+
+console.log(`\n${fails ? `✗ ${fails} 项失败` : "✓ 全部通过"}`);
+process.exit(fails ? 1 : 0);

@@ -1,0 +1,36 @@
+# dsh-memory-ours —— 条目化记忆（structured entries）
+#
+# 与 soul-md 并存、不抢它的工具名：
+#   soul-md        = 人格卡 + core.md 注入（memory_append / memory_read / soul_*）
+#   dsh-memory-ours = 结构化条目（mem_entries_*），数据按 scope 隔离
+#
+# 装法（二选一）：
+#   A. 从目录安装：把本目录放进 profile 的 vendor/ 下，package.json 里写
+#        "dsh-memory-ours": "link:./vendor/dsh-memory-ours"
+#      再在本 patch 里追加下面的 insert 块。
+#   B. 已发布到 npm：dependencies 里写版本号，bundles 里加 "dsh-memory-ours"。
+#
+# 注意：本插件的 tools 需要 `agent` 与 `sessionQuery` 服务；
+#       注入层需要 `systemPrompt`，定时投递需要 `schedule`。
+- insert:
+    - id: memory-ours
+      name: 'dsh-memory-ours'
+      config:
+        # 数据目录：默认 $DSH_HOME/soul-md/memory-ours
+        # baseDir: ''
+        # 拿不到会话绑定时的兜底作用域
+        defaultScope: global
+        # 常驻段（mem:core）：影子期先关掉，看够 mem_entries_core 的输出再开
+        injectCore: false
+        coreMaxChars: 8000
+        # index = 只给索引（推荐）；full = 全文铺开
+        coreMode: index
+        coreRecentPerTopic: 3
+        # 档案类 topic 只走检索、不常驻，避免把现行结论挤出预算
+        coreSkipTopics: eac-archive
+        # 召回注入：off / hint（只给一句提示） / auto（带正文）
+        injection:
+          mode: hint
+          maxEntries: 3
+          maxChars: 400
+          cooldownMinutes: 5
