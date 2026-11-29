@@ -636,6 +636,8 @@ export function apply(ctx, config) {
   // text() 只读缓存；缓存按 scope 分，60 秒内不重算。
   const CORE_TOPIC_ORDER = ["tech", "ops", "bili-ops", "people", "misc", "eac-archive"];
   const coreCache = new Map(); // scope -> { at, text, total, shown, dropped }
+  // 降噪：同一 scope 同一分钟只记一条 core 日志；字数变了（条目增减 / 预算变化）才补记。
+  let coreLogMark = { key: "", chars: -1 };
 
   const coreCfg = () => ({
     enabled: Boolean(config?.injectCore ?? false),
@@ -810,15 +812,21 @@ export function apply(ctx, config) {
             }
           }
           if (!hit?.text) return "";
-          void logRecall({
-            at: stampOf(),
-            kind: "core",
-            session: sid,
-            scope,
-            chars: hit.text.length,
-            total: hit.total,
-            shown: hit.shown,
-          });
+          // 一次装配会渲染好几次 core，逐次记账会把日志撑成噪声：一分钟一条，字数变了再补。
+          const at = stampOf();
+          const markKey = `${scope}|${at.slice(0, 16)}`;
+          if (coreLogMark.key !== markKey || coreLogMark.chars !== hit.text.length) {
+            coreLogMark = { key: markKey, chars: hit.text.length };
+            void logRecall({
+              at,
+              kind: "core",
+              session: sid,
+              scope,
+              chars: hit.text.length,
+              total: hit.total,
+              shown: hit.shown,
+            });
+          }
           return hit.text;
         } catch {
           return "";
