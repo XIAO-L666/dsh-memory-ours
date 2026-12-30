@@ -1,7 +1,7 @@
-// 离线自检：不启动 cordis，只验证「从真实 profile 配置推导 scope」和「按月归集」这两段逻辑。
-// 关键做法：先断言 index.js 里存在完全相同的代码片段（同源），再用同片段跑真实数据。
-// 这样不会出现「测试过了、装进去的是另一份」。
-import { readFile } from "node:fs/promises";
+// 离线自检：node _selftest.mjs。只用合成配置与临时目录，无需启动宿主。
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const SRC = new URL("./src/index.js", import.meta.url);
@@ -259,6 +259,102 @@ ok(src.includes("const pickHits = (st, m, now) => {") && src.includes("const com
 ok(src.includes("mode: m.mode,") && src.includes("kind: \"assemble\","), "assemble 记录里带 mode，能区分 hint / auto");
 
 
+
+// ── 9. 直接加载生产路径与绑定函数，替换宿主提供的 home，不访问本机配置 ──
+console.log("9) 独立数据目录与绑定");
+const imports = src.slice(0, src.indexOf("import z from"));
+const helpers = src.slice(src.indexOf("export function apply"), src.indexOf("  const pad ="));
+const code = imports + helpers + `
+  const resolveDshHome = () => ctx.home;
+  return { baseDir, fileOf, scopeFor, scopeForSync };
+} `;
+const { apply } = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
+const tmp = await mkdtemp(join(tmpdir(), "memory-ours-test-"));
+try {
+  const home = join(tmp, "upgrade");
+  const old = join(home, "soul-md", "memory-ours");
+  const root = join(home, "memory-ours");
+  const file = join(root, "bindings.json");
+  const profile = join(home, "profiles", "desktop");
+  const patch = join(profile, "cordis.patch.yml");
+  const session = "session-bbbbbbbb-2222-4222-8222-222222222222";
+  const cwd = "E:\\wechatdsh";
+  const exec = { agent: { session: { id: session, header: { cwd } } } };
+  const workspaceOnly = { agent: { session: { cwd: "e:/WechatDSH/" } } };
+  const data = join("tech", "entries.jsonl");
+  await mkdir(join(old, "tech"), { recursive: true });
+  await writeFile(join(old, data), "original\n");
+  await writeFile(join(old, "recall-log.jsonl"), "log\n");
+  await mkdir(profile, { recursive: true });
+  await writeFile(patch, "- insert:\n" + FIXTURE.replace("    sessions:", [
+    "    workspaces:", "      E:\\wechatdsh: 微信小助手", "    sessions:",
+  ].join("\n")).replace(/^/gm, "    ") + "\n      config:\n        sessions:\n          session-other: wrong");
+  const api = apply({ home }, { defaultScope: "fallback" });
+  ok(!existsSync(root), "首次使用前不创建新目录");
+  ok(api.scopeForSync("", exec) === "tech", "同步冷启动导入绑定，会话优先于工作区");
+  ok(api.baseDir() === root && api.fileOf("tech") === join(root, data), "新默认路径与 scope 子目录");
+  ok(await readFile(join(root, data), "utf8") === "original\n" &&
+     await readFile(join(old, data), "utf8") === "original\n", "条目复制成功且原件保留");
+  ok(await readFile(join(root, "recall-log.jsonl"), "utf8") === "log\n", "完整迁移根目录日志");
+  await writeFile(join(root, data), "new\n");
+  ok(apply({ home }, {}).baseDir() === root && await readFile(join(root, data), "utf8") === "new\n", "重启不覆盖已迁移数据");
+  const seeded = JSON.parse(await readFile(file, "utf8"));
+  ok(Object.keys(seeded.sessions).length === 3 && seeded.sessions[session] === "tech", "只导入目标配置的有效会话");
+  ok(seeded.workspaces[cwd] === "微信小助手" && await api.scopeFor("", workspaceOnly) === "微信小助手", "导入工作区，兼容 Windows 大小写与分隔符");
+  ok(await api.scopeFor("manual", exec) === "manual" && api.scopeForSync("manual", exec) === "manual", "显式 scope 覆盖两种绑定");
+  await writeFile(patch, FIXTURE.replace(": tech", ": changed"));
+  ok(await apply({ home }, {}).scopeFor("", exec) === "tech", "已有绑定不再跟随旧配置");
+  await rm(patch);
+  await writeFile(file, JSON.stringify({ sessions: { [session]: "技术支持" }, workspaces: { [cwd]: "备用" } }));
+  ok(await api.scopeFor("", exec) === "技术支持", "无 profile 配置，15 秒内发现 bindings 变更");
+  ok(apply({ home }, {}).scopeForSync("", { agent: { session } }) === "技术支持", "同步装配支持字符串会话 ID");
+  await writeFile(file, "{");
+  ok(api.scopeForSync("", exec) === "fallback" && await api.scopeFor("", exec) === "fallback", "文件损坏后同步和异步都回落");
+  ok(await readFile(file, "utf8") === "{", "损坏的文件留给用户修复");
+  await writeFile(file, JSON.stringify({ workspaces: { [cwd]: "修复" } }));
+  ok(api.scopeForSync("", exec) === "修复", "修复后立即按 header.cwd 匹配");
+  // 用 Host 替身注册真实工具和注入回调，禁用异步日志以免它与临时目录清理竞争。
+  const runtime = imports + "const defineTool = t => t;\n" +
+    src.slice(src.indexOf("const STATUSES")).replace("const logRecall = async (row) => {", "const logRecall = async (row) => { return;");
+  const plugin = await import("data:text/javascript;base64," + Buffer.from(runtime).toString("base64"));
+  const registered = {}, prompts = {}, claims = [];
+  plugin.apply({
+    tools: { register(t) { registered[t.name] = t; } },
+    systemPrompt: { context(p) { prompts[p.name] = p; } },
+    on(event, handler) { if (event === "agent/inbox/claimed") claims.push(handler); },
+  }, { baseDir: root, injectCore: true });
+  for (const scope of ["修复", "重绑"]) {
+    await mkdir(join(root, scope), { recursive: true });
+    await writeFile(join(root, scope, "entries.jsonl"), JSON.stringify({ id: "m-test", status: "confirmed", topic: "tech", content: "测试条目" }) + "\n");
+  }
+  const result = await registered.mem_entries_index.execute({}, exec);
+  ok(result.scope === "修复" && result.total === 1 && result.dir === join(root, "修复"), "真实 index 工具按工作区读取条目");
+  for (const claim of claims) await claim({ ...exec, message: { content: [{ type: "text", text: "测试条目" }] }, turn: 1 });
+  const assembly = { agent: { session } };
+  ok(prompts["mem:core"].text(assembly).startsWith("[memory-core] 修复 已确认 1 条"), "装配只有 ID 时保留 claimed 的工作区");
+  await writeFile(file, JSON.stringify({ sessions: { [session]: "重绑" } }));
+  ok(prompts["mem:core"].text(assembly).startsWith("[memory-core] 重绑 已确认 1 条"), "重新绑定后装配不复用旧 scope");
+
+  const clean = join(tmp, "clean");
+  const custom = join(tmp, "custom");
+  const fresh = apply({ home: clean }, { baseDir: custom });
+  ok(await fresh.scopeFor("", exec) === "global" && fresh.baseDir() === custom && !existsSync(clean), "自定义目录不触碰默认路径");
+  ok(JSON.stringify(JSON.parse(await readFile(join(custom, "bindings.json"), "utf8"))) === '{"sessions":{},"workspaces":{}}', "全新安装生成空映射");
+
+  // 在临时副本里模拟复制中断，不依赖管理员权限或平台特有文件权限。
+  const retryHome = join(tmp, "retry");
+  const retryOld = join(retryHome, "soul-md", "memory-ours");
+  await mkdir(retryOld, { recursive: true });
+  await writeFile(join(retryOld, "log"), "ok");
+  const fault = code.replace("cpSync(old, stage,", 'if (ctx.fail) { writeFileSync(join(stage, "partial"), "x"); throw Error("copy"); } cpSync(old, stage,');
+  const ctx = { home: retryHome, fail: true };
+  const retry = (await import("data:text/javascript;base64," + Buffer.from(fault).toString("base64"))).apply(ctx, {});
+  ok(retry.baseDir() === retryOld && (await readdir(retryHome)).length === 1, "复制失败仍可用旧库，无半成品");
+  ctx.fail = false;
+  ok(await readFile(join(retry.baseDir(), "log"), "utf8") === "ok" && retry.baseDir() === join(retryHome, "memory-ours"), "同一实例可重试迁移");
+} finally {
+  await rm(tmp, { recursive: true, force: true });
+}
 
 console.log(`\n${fails ? `✗ ${fails} 项失败` : "✓ 全部通过"}`);
 process.exit(fails ? 1 : 0);

@@ -40,12 +40,31 @@ cp -r dsh-memory-ours "$DSH_HOME/profiles/<profile>/vendor/"
 
 `dsh.profile.bundles` 里也要出现 `dsh-memory-ours`，否则不会加载。改源码要重启 DSH；**改配置是热加载**的。
 
+## 数据目录与作用域
+
+默认根目录是 `$DSH_HOME/memory-ours`。每个作用域的条目放在 `<scope>/entries.jsonl`，根目录下的 `bindings.json` 保存绑定。设置 `baseDir` 会同时改变条目、日志和绑定文件的位置。
+
+```json
+{
+  "sessions": { "session-aaaaaaaa-1111-4111-8111-111111111111": "技术支持" },
+  "workspaces": { "E:\\wechatdsh": "微信小助手" }
+}
+```
+
+工具按 **显式 scope → 会话 ID → 工作区路径 → defaultScope** 选择作用域。工作区取会话的 `header.cwd` 或 `cwd`，按完整绝对路径匹配。Windows 盘符路径忽略大小写和分隔符差异。宿主只提供会话 ID 或没有绝对路径时跳过工作区，不使用进程目录。未绑定会话默认共享 `global`。
+
+首次访问默认目录时，若新目录不存在且检测到旧版数据，插件会先复制整个旧库到临时目录，完成后再改名。旧库保留，已有新目录不会被合并或覆盖。复制失败时暂用旧库，后续访问重试。自定义目录不自动搬迁。
+
+首次需要推导作用域且缺少 `bindings.json` 时，插件从各 profile 的 `cordis.patch.yml` 一次性导入旧版会话和工作区绑定（支持常规缩进块，跳过 `none`）。没有旧配置时生成上面的两个空映射。升级后请核对导入结果，之后直接编辑 JSON。要清空绑定请保留两个空映射，删除文件会再次触发导入。
+
+每次解析都会检查文件元数据，缓存最长 15 秒。文件损坏时保留原文件并回落到 `defaultScope`，显式 scope 仍有效。
+
 ## 配置
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `baseDir` | `$DSH_HOME/soul-md/memory-ours` | 数据目录，一 scope 一个 `entries.jsonl` |
-| `defaultScope` | `global` | 会话没绑卡时的兜底作用域 |
+| `baseDir` | `$DSH_HOME/memory-ours` | 数据目录，一 scope 一个 `entries.jsonl` |
+| `defaultScope` | `global` | 会话和工作区均未匹配时的兜底作用域 |
 | `maxContentChars` | `120` | 单条正文上限（超了直接拒，不截断） |
 | `injectCore` | `false` | 是否注入 `mem:core` 常驻段（影子期先关） |
 | `coreMaxChars` | `8000` | 常驻段预算 |
@@ -90,13 +109,12 @@ cp -r dsh-memory-ours "$DSH_HOME/profiles/<profile>/vendor/"
 npm test        # = node _selftest.mjs
 ```
 
-离线运行、不需要实例：既断言 `src/index.js` 里真的有那几段关键代码（防止「测试过了、装进去的是另一份」），也用合成 fixture 跑一遍 scope 推导、时间线归集、提词与打分规则。当前 70+ 条断言。
+离线运行、不需要实例：既断言 `src/index.js` 里真的有那几段关键代码（防止「测试过了、装进去的是另一份」），也用合成 fixture 跑一遍 scope 推导、时间线归集、提词与打分规则。目录迁移和绑定解析直接运行源码中的函数，测试数据仅写入临时目录。
 
 ## 兼容性
 
 - DSH `0.2.2-rc.x`（用到 `systemPrompt.context`、`agent/inbox/claimed`、`schedule.create`、`sessionQuery.filterEvents`）。
 - 需要 Host 提供 `@deepseek-ai/dsh-tools`；不需要额外依赖，纯 Node 内置模块。
-- 与 `dsh-soul-md` 共存：工具名不重叠；如果两个都想注入 `memory` 段，记得只开一个的注入（本插件的 `injectCore` 默认关闭）。
 
 ## 许可
 

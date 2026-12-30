@@ -45,7 +45,7 @@ body:
     id: logs
     attributes:
       label: recall-log 的两行
-      description: "$DSH_HOME/soul-md/memory-ours/recall-log.jsonl 里对应时间的 claimed 与 assemble"
+      description: "$DSH_HOME/memory-ours/recall-log.jsonl 里对应时间的 claimed 与 assemble"
       render: json
   - type: textarea
     id: expected

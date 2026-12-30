@@ -1,5 +1,9 @@
 # Changelog
 
+## 未发布
+
+- 默认数据目录改为 `$DSH_HOME/memory-ours`，首次访问自动复制旧库。会话和工作区绑定改由根目录的 `bindings.json` 管理，首次初始化可导入旧配置。
+
 ## 0.2.0 — 2026-11-29
 
 结构化记忆的第一版完整形态。
@@ -9,7 +13,7 @@
 - `mem_entries_propose` / `mem_entries_confirm`：`pending → confirmed` 两步走，模型不能自己落笔。
 - `mem_entries_append`：窄门，只收 `owner_quote`（主人的原话），跳过 pending。
 - `mem_entries_update`：`expired` / `superseded` / 压缩正文；没有物理删除。
-- 数据落 `$DSH_HOME/soul-md/memory-ours/<scope>/entries.jsonl`，一 scope 一文件。
+- 数据落 `<baseDir>/<scope>/entries.jsonl`，一 scope 一文件。
 
 ### 检索
 

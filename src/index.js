@@ -1,20 +1,19 @@
 /**
  * dsh-memory-ours — 条目化记忆（《记忆插件设计.md》P0）
  *
- * 与 soul-md 并存分工，工具名不重叠：
- *   soul-md     人格卡 + core.md 注入 + memory_append/memory_read
- *   本插件      mem_entries_* 结构化条目
- *
  * 硬规则（运营 2026-11-08 拍板）：
  *   1. 工具名不许叫 memory_*，一眼分得开
  *   2. 一件事只许一处权威：进了条目的东西不抄回 core.md
- *   3. 数据按 scope（卡名）隔离，不是一个大池子
+ *   3. 数据按 scope 隔离，不是一个大池子
  *   4. propose 只提议，落笔要 confirm；不自动删已落笔条目
  *   5. 冲突只提示不阻断；只在同一 topic 内做关键词粗筛
  */
-import { readFile, writeFile, mkdir, readdir, stat } from "node:fs/promises";
-import { readFileSync, readdirSync } from "node:fs";
-import { dirname, join, isAbsolute } from "node:path";
+import { readFile, writeFile, mkdir, stat } from "node:fs/promises";
+import {
+  constants, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  renameSync, rmSync, statSync, writeFileSync,
+} from "node:fs";
+import { dirname, join, isAbsolute, normalize, win32 } from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 import { defineTool } from "@deepseek-ai/dsh-tools";
@@ -45,7 +44,6 @@ export const Config = z.object({
     cooldownMinutes: z.number().default(5),
   }),
   // 常驻 core 段（2026-11-29 加）：把已确认条目渲染成「我的底子」塞进系统提示，
-  // 用来替代 soul-md 被 injectMaxChars 截断的 memory 段（技术支持.md 34 KB 只进得去前 8000 字）。
   //   false —— 只提供 mem_entries_core 预览，不注入（影子期默认）
   //   true  —— 每次装配注入，预算 coreMaxChars，按 topic 分组、逐条带 id
   injectCore: z.boolean().default(false),
@@ -67,9 +65,33 @@ const KINDS = ["owner_quote", "inference"];
 
 export function apply(ctx, config) {
   // ── 路径与时间 ────────────────────────────────────────────────
+  // 首次访问先在同一文件系统内复制，完成后再发布整个目录。
+  let readyDir;
   const baseDir = () => {
     const custom = String(config?.baseDir ?? "").trim();
-    return custom || join(resolveDshHome(), "soul-md", "memory-ours");
+    if (custom) return custom;
+    if (readyDir) return readyDir;
+    const home = resolveDshHome();
+    const dest = join(home, "memory-ours");
+    const old = join(home, "soul-md", "memory-ours");
+    let stage;
+    try {
+      if (!statSync(dest, { throwIfNoEntry: false }) && statSync(old, { throwIfNoEntry: false })?.isDirectory()) {
+        stage = mkdtempSync(join(home, ".memory-ours-"));
+        cpSync(old, stage, { recursive: true, verbatimSymlinks: true });
+        renameSync(stage, dest);
+        stage = undefined;
+      }
+      readyDir = dest;
+    } catch {
+      // 另一个实例可能已迁完。否则暂用原库，下次访问重试，避免创建空目标挡住迁移。
+      return existsSync(dest) ? dest : old;
+    } finally {
+      if (stage) {
+        try { rmSync(stage, { recursive: true, force: true }); } catch {}
+      }
+    }
+    return readyDir;
   };
 
   const sanitizeScope = (scope) => {
@@ -78,111 +100,136 @@ export function apply(ctx, config) {
     return use.replace(/[\\/:*?"<>|\s]+/g, "_");
   };
 
-  // 会话 id → 卡名 的缓存（15 秒），免得每次调用都读一遍 profile 配置
-  let cardCache = { at: 0, map: new Map() };
-
-  // ── 默认 scope：按「当前会话绑了哪张 soul-md 卡」现推 ──────────
-  // 硬规矩是记忆按卡隔离、不写 global。但一个 profile 只有一个插件实例、一个 defaultScope，
-  // 光靠配置填死必然让某个会话串到别的池子。所以默认 scope 这样定：
-  //   显式传 scope → 用它；否则 sessions 里绑了卡 → 用卡名；绑定是 none / 没绑 → 回落 defaultScope。
-  // 卡名从 profile 的 cordis.patch.yml 里扫 soul-md 那段的 sessions 映射，不引 YAML 依赖；按时间缓存。
-  const parseCardMap = (raw, map) => {
-    // 只认 soul-md 那一段，免得别的插件的 sessions 混进来
+  // 只在首次创建绑定文件时导入旧配置。先按插件缩进切段，兼容 insert 下的嵌套列表。
+  const importProfile = (yaml, bindings) => {
+    const lines = yaml.split(/\r?\n/);
+    const start = lines.findIndex(line => /^\s*(?:-\s+)?name:\s*['"]?dsh-soul-md['"]?\s*(?:#.*)?$/.test(line));
+    if (start < 0) return;
+    const indent = lines[start].indexOf("name:");
+    const section = [lines[start].trim()];
+    // 只提取配置直接子项，避免误读多行正文中同名的示例。统一缩进后再切块。
+    let inConfig = false, keyDepth, mapping;
+    for (const line of lines.slice(start + 1)) {
+      if (/^\s*(#|$)/.test(line)) continue;
+      const depth = line.search(/\S/);
+      const text = line.trim();
+      if (depth < indent || (depth === indent && text.startsWith("- "))) break;
+      if (depth === indent) {
+        inConfig = /^config:\s*(?:#.*)?$/.test(text);
+        continue;
+      }
+      if (!inConfig) continue;
+      keyDepth ??= depth;
+      if (depth === keyDepth) {
+        mapping = /^(sessions|workspaces):\s*(?:#.*)?$/.exec(text)?.[1];
+        if (mapping) section.push("    " + mapping + ":");
+      } else if (mapping) {
+        section.push("      " + text.replace(/^["'](session-[\w-]+)["']\s*:/, "$1:"));
+      }
+    }
+    const raw = section.join("\n");
     const seg = /name:\s*['"]?dsh-soul-md['"]?([\s\S]*?)(?:\n-\s+id:|\n-\s+insert:|$)/.exec(raw);
     if (!seg) return;
     const block = /sessions:\s*(?:\n([\s\S]*?))?(?=\n\s{0,4}\w+:|\n-\s|\s*$)/.exec(seg[1]);
-    if (!block || !block[1]) return;
-    for (const line of block[1].split(/\r?\n/)) {
+    const valueOf = text => text.replace(/\s+#.*$/, "").replace(/^["']|["']$/g, "").trim();
+    for (const line of (block?.[1] ?? "").split("\n")) {
       const t = /^\s*(session-[0-9a-zA-Z-]+)\s*:\s*(.+?)\s*$/.exec(line);
       if (!t) continue;
-      const card = t[2].replace(/\s+#.*$/, "").replace(/^["']|["']$/g, "").trim();
-      if (!card || card === "none") continue;
-      map.set(t[1], card);
+      const value = valueOf(t[2]);
+      if (value && value !== "none") bindings.sessions[t[1]] = value;
+    }
+    const workspaces = /^\s*workspaces:[ \t]*(?:#.*)?\n((?:[ \t]{6,}.+(?:\n|$))*)/m.exec(seg[1]);
+    for (const line of (workspaces?.[1] ?? "").split("\n")) {
+      const pair = /^\s*(.+?)\s*:\s+(.+?)\s*$/.exec(line);
+      if (!pair) continue;
+      const path = valueOf(pair[1]).replace(/\\\\/g, "\\");
+      const value = valueOf(pair[2]);
+      if (path && value && value !== "none") bindings.workspaces[path] = value;
     }
   };
 
-  const cardMapOf = async () => {
-    const now = Date.now();
-    if (now - cardCache.at < 15000) return cardCache.map;
-    const map = new Map();
-    const root = join(resolveDshHome(), "profiles");
-    try {
-      const dirs = await readdir(root, { withFileTypes: true });
-      for (const d of dirs) {
+  const seedBindings = (dir, file) => {
+    const bindings = { sessions: {}, workspaces: Object.create(null) };
+    const profiles = join(resolveDshHome(), "profiles");
+    if (statSync(profiles, { throwIfNoEntry: false })?.isDirectory()) {
+      for (const d of readdirSync(profiles, { withFileTypes: true })) {
         if (!d.isDirectory()) continue;
-        let raw = "";
         try {
-          raw = await readFile(join(root, d.name, "cordis.patch.yml"), "utf8");
-        } catch {
-          continue;
+          importProfile(readFileSync(join(profiles, d.name, "cordis.patch.yml"), "utf8"), bindings);
+        } catch (err) {
+          if (err.code !== "ENOENT") throw err;
         }
-        parseCardMap(raw, map);
       }
-    } catch {
-      // 读不到就当地图是空的：回落到 defaultScope，不影响工具可用
     }
-    cardCache = { at: now, map };
-    return map;
-  };
-
-  // 同步版：systemPrompt 的装配是同步的，不能 await，只能在这里同步读映射。
-  // 注意：定时提醒（schedule）进来的那轮不会触发 agent/inbox/claimed，
-  // 若只靠异步版预热，那条会话整轮都拿不到 mem:core。所以装配侧必须有同步兜底。
-  const cardMapSync = () => {
-    const now = Date.now();
-    if (now - cardCache.at < 15000) return cardCache.map;
-    const map = new Map();
-    const root = join(resolveDshHome(), "profiles");
+    mkdirSync(dir, { recursive: true });
+    const tmp = mkdtempSync(join(dir, ".bindings-"));
     try {
-      for (const d of readdirSync(root, { withFileTypes: true })) {
-        if (!d.isDirectory()) continue;
-        let raw = "";
-        try {
-          raw = readFileSync(join(root, d.name, "cordis.patch.yml"), "utf8");
-        } catch {
-          continue;
-        }
-        parseCardMap(raw, map);
-      }
-    } catch {
-      // 同异步版：读不到就当空
+      const source = join(tmp, "bindings.json");
+      writeFileSync(source, JSON.stringify(bindings, null, 2) + "\n");
+      // 独占创建，不能覆盖并发生成或用户刚写入的文件。
+      copyFileSync(source, file, constants.COPYFILE_EXCL);
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
-    cardCache = { at: now, map };
-    return map;
   };
 
-  const scopeFor = async (explicitScope, exec) => {
+  const workspaceKey = path => {
+    if (typeof path !== "string" || !path.trim()) return "";
+    const p = path.trim();
+    if (win32.isAbsolute(p) && !p.startsWith("/")) return win32.normalize(p).replace(/\\$/, "").toLowerCase();
+    return isAbsolute(p) ? normalize(p).replace(/\/$/, "") || "/" : "";
+  };
+
+  let bindingCache;
+  const bindingsOf = () => {
+    try {
+      const dir = baseDir();
+      const file = join(dir, "bindings.json");
+      let info = statSync(file, { throwIfNoEntry: false });
+      if (!info) {
+        seedBindings(dir, file);
+        info = statSync(file);
+      }
+      const key = [file, info.ino, info.size, info.mtimeMs, info.ctimeMs].join("|");
+      const now = Date.now();
+      if (bindingCache?.key === key && now - bindingCache.at < 15000) return bindingCache;
+      const data = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+      const mapping = (obj, keyOf) => {
+        const map = new Map();
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) return map;
+        for (const [name, value] of Object.entries(obj)) {
+          const k = keyOf(name);
+          if (k && typeof value === "string" && value.trim()) map.set(k, value.trim());
+        }
+        return map;
+      };
+      bindingCache = { key, at: now, sessions: mapping(data.sessions, s => s.trim()),
+        workspaces: mapping(data.workspaces, workspaceKey) };
+      return bindingCache;
+    } catch {
+      bindingCache = undefined;
+      return null;
+    }
+  };
+
+  // 同步装配（包括未触发 claimed 的定时提醒）和异步工具共用同一份快照。
+  const scopeForSync = (explicitScope, exec, claimedCwd) => {
     const explicit = String(explicitScope ?? "").trim();
     if (explicit) return sanitizeScope(explicit);
-    let sid = "";
+    const bindings = bindingsOf();
     try {
-      sid = String(exec?.agent?.session?.id ?? "").trim();
+      const s = exec?.agent?.session;
+      const sid = String(typeof s === "string" ? s : s?.id ?? "").trim();
+      const sessionScope = bindings?.sessions.get(sid);
+      if (sessionScope) return sanitizeScope(sessionScope);
+      return sanitizeScope(bindings?.workspaces.get(workspaceKey(s?.header?.cwd ?? s?.cwd ?? claimedCwd)));
     } catch {
-      sid = "";
+      return sanitizeScope("");
     }
-    if (sid) {
-      const card = (await cardMapOf()).get(sid);
-      if (card) return sanitizeScope(card);
-    }
-    return sanitizeScope("");
   };
-
-  // 同步版 scopeFor：给 systemPrompt 装配用
-  const scopeForSync = (explicitScope, exec) => {
-    const explicit = String(explicitScope ?? "").trim();
-    if (explicit) return sanitizeScope(explicit);
-    let sid = "";
-    try {
-      sid = String(exec?.agent?.session?.id ?? "").trim();
-    } catch {
-      sid = "";
-    }
-    if (sid) {
-      const card = cardMapSync().get(sid);
-      if (card) return sanitizeScope(card);
-    }
-    return sanitizeScope("");
-  };
+  const scopeFor = async (explicitScope, exec) => scopeForSync(explicitScope, exec);
 
   const fileOf = (scope) => join(baseDir(), sanitizeScope(scope), "entries.jsonl");
 
@@ -338,7 +385,7 @@ export function apply(ctx, config) {
   // ── 注入层（P0：hint 档） ─────────────────────────────────────
   // 三条依据（2026-11-28 读源码 + 调研，不是猜的）：
   //   1) 时序：DSH 装配 prompt 发生在 agent/pre-step **之前**，所以「本轮该提示什么」
-  //      必须在 agent/inbox/claimed 里算好（soul-md index.js:298-321 同理）；
+  //      必须在 agent/inbox/claimed 里算好；
   //      在 agent/pre-step 里插消息到不了模型（deja 实测）。
   //   2) 通道：ctx.systemPrompt.context({ text: fn }) 是 runtime context，text 可为函数、
   //      每次装配现算；persona 若设 complete:true 会清空别的 section，这里只用 context。
@@ -350,7 +397,7 @@ export function apply(ctx, config) {
     cooldownMinutes: Math.max(0, Math.min(1440, Number(config?.injection?.cooldownMinutes ?? 5))),
   });
 
-  // session -> { query, scope, hits, turn, at }
+  // 装配可能只给会话 ID，保留 claimed 取到的工作区以便重新解析绑定。
   const recallState = new Map();
   // scope|topic -> 上次注入时刻（同 topic 冷却）
   const topicCooldown = new Map();
@@ -553,9 +600,10 @@ export function apply(ctx, config) {
       const text = srcKind === "schedule" ? reminderQueryOf(rawText) : rawText;
       const sid = String(agent?.session?.id ?? (typeof agent?.session === "string" ? agent.session : "")).trim();
       if (!sid) return;
-      const scope = await scopeFor(undefined, { agent: { session: { id: sid } } });
+      const scope = await scopeFor(undefined, { agent });
       const hits = await rankHits(text, scope, m.maxEntries);
-      recallState.set(sid, { query: text.slice(0, 300), scope, hits, turn, at: Date.now() });
+      const cwd = agent?.session?.header?.cwd ?? agent?.session?.cwd;
+      recallState.set(sid, { cwd, query: text.slice(0, 300), scope, hits, turn, at: Date.now() });
       if (recallState.size > 64) recallState.delete(recallState.keys().next().value);
       await logRecall({
         at: stampOf(),
@@ -592,6 +640,7 @@ export function apply(ctx, config) {
           const sid = String(assembly?.agent?.session?.id ?? (typeof assembly?.agent?.session === "string" ? assembly.agent.session : "")).trim();
           const st = recallState.get(sid);
           if (!st || !st.hits || !st.hits.length) return "";
+          if (scopeForSync(undefined, assembly, st.cwd) !== st.scope) return "";
 
           const now = Date.now();
           // 同一轮只注入一次（装配可能被调多次）
@@ -772,7 +821,7 @@ export function apply(ctx, config) {
       if (!c.enabled) return;
       const sid = String(agent?.session?.id ?? (typeof agent?.session === "string" ? agent.session : "")).trim();
       if (!sid) return;
-      const scope = await scopeFor(undefined, { agent: { session: { id: sid } } });
+      const scope = await scopeFor(undefined, { agent });
       const hit = coreCache.get(scope);
       if (hit && Date.now() - hit.at < 60000) return;
       await refreshCore(scope);
@@ -798,7 +847,7 @@ export function apply(ctx, config) {
           // 定时提醒（schedule）进来的一轮不触发 agent/inbox/claimed，
           // 这时 recallState 里没有记录、coreCache 也没预热 —— 现场同步兜底，
           // 否则那条会话整轮都拿不到 mem:core（运营的 13:30 / 22:00 正是这种）。
-          const scope = st?.scope || scopeForSync(undefined, assembly);
+          const scope = scopeForSync(undefined, assembly, st?.cwd);
           if (!scope) return "";
           let hit = coreCache.get(scope);
           if (!hit?.text || Date.now() - hit.at > 60000) {
@@ -844,7 +893,7 @@ export function apply(ctx, config) {
       description:
         "只读：把某个 scope 里所有已确认条目渲染成「常驻 core 段」的样子（默认 index 档：按 topic 给条数/字宽+最近几条；可传 mode=full 看全铺开），并返回字数统计。用来在 injectCore 打开前先看它会长什么样。不写任何东西。",
       parameters: {
-        scope: { type: "string", description: "哪个 scope；默认按当前会话绑的卡推" },
+        scope: { type: "string", description: "哪个 scope；默认按会话或工作区绑定推导" },
         maxChars: { type: "number", description: "预算字数，默认取配置 coreMaxChars（8000）" },
         mode: { type: "string", description: "index（默认，只给索引+最近几条）或 full（每条都铺开）" },
         recent: { type: "number", description: "index 档每个主题展示最近几条，默认取配置 coreRecentPerTopic（3）" },
@@ -881,7 +930,7 @@ export function apply(ctx, config) {
         "只读：把一个主题（topic）下所有已确认、未过期的条目原文取出来（新的在前），用来把索引里的线索展开成细节。取回后按当前问题重组，不要把清单原样复述。不写任何东西。",
       parameters: {
         topic: { type: "string", required: true, description: "主题名，如 tech / ops / bili-ops / people / misc" },
-        scope: { type: "string", description: "限定 scope；默认按当前会话绑的卡推" },
+        scope: { type: "string", description: "限定 scope；默认按会话或工作区绑定推导" },
         limit: { type: "number", description: "最多几条，默认 50，上限 200" },
         includeExpired: { type: "boolean", description: "是否连已作废（expired）的也带出来，默认 false" },
       },
@@ -926,7 +975,7 @@ export function apply(ctx, config) {
         "只读：按当前注入逻辑给条目打分（BM25-lite + 加权 RRF + 证据门槛），返回命中条目、分数、命中的词与走的是哪一路，以及这一轮本来会注入的那行提示。用来核对「为什么提示了 / 为什么没提示」。不写任何东西。",
       parameters: {
         query: { type: "string", required: true, description: "要试的查询，通常就是一句话" },
-        scope: { type: "string", description: "限定 scope；默认按当前会话绑的卡推" },
+        scope: { type: "string", description: "限定 scope；默认按会话或工作区绑定推导" },
         limit: { type: "number", description: "最多几条，默认取 injection.maxEntries" },
       },
       output: {
@@ -967,7 +1016,7 @@ export function apply(ctx, config) {
         kind: { type: "string", required: true, description: "owner_quote（主人原话）或 inference（我的推断）" },
         topic: { type: "string", required: true, description: "同类结论归一张 topic，如 bili-ops / tech / people / misc" },
         quote: { type: "string", description: "kind=owner_quote 时必填：逐字原话，不许改写" },
-        scope: { type: "string", description: "哪张卡的数据；默认取插件配置 defaultScope" },
+        scope: { type: "string", description: "哪个 scope；默认按会话或工作区绑定推导" },
         date_spoken: { type: "string", description: "这句话出现的日期 YYYY-MM-DD，默认今天" },
         date_effective: { type: "string", description: "什么时候开始作数 YYYY-MM-DD；默认等于 date_spoken" },
         expires_after: { type: "string", description: "有效期：never 或 1d / 7d / 30d" },
@@ -1065,7 +1114,7 @@ export function apply(ctx, config) {
         content: { type: "string", required: true, description: "一句话结论，≤120 字；只能是原话的压缩，不许延伸" },
         quote: { type: "string", required: true, description: "主人原话，逐字引用，不许改写" },
         topic: { type: "string", required: true, description: "同类结论归一张 topic，如 bili-ops / tech / people / misc" },
-        scope: { type: "string", description: "写进哪个 scope；不给则按当前会话绑的卡推（本会话=技术支持）；没绑卡就回落 global——那是本机没绑卡会话共用区，跨会话可见，非必要别写" },
+        scope: { type: "string", description: "写进哪个 scope；不给则按会话或工作区绑定推导；未绑定时回落 defaultScope，默认 global——那是本机未绑定会话共用区，跨会话可见，非必要别写" },
         date_spoken: { type: "string", description: "这句话出现的日期 YYYY-MM-DD，默认今天" },
         date_effective: { type: "string", description: "什么时候开始作数 YYYY-MM-DD；默认等于 date_spoken" },
         expires_after: { type: "string", description: "有效期：never 或 1d / 7d / 30d" },
@@ -1156,7 +1205,7 @@ export function apply(ctx, config) {
         id: { type: "string", required: true, description: "提议条目 id" },
         decision: { type: "string", required: true, description: "confirm 或 drop" },
         content: { type: "string", description: "confirm 时可顺便改正文（≤120 字）" },
-        scope: { type: "string", description: "条目所在 scope；默认取配置 defaultScope" },
+        scope: { type: "string", description: "条目所在 scope；默认按会话或工作区绑定推导" },
       },
       output: {
         schema,
@@ -1222,7 +1271,7 @@ export function apply(ctx, config) {
         query: { type: "string", description: "关键词；不给则按 topic / 状态过滤" },
         topic: { type: "string", description: "限定 topic" },
         status: { type: "string", description: "pending / confirmed / expired / superseded；不给则为 confirmed" },
-        scope: { type: "string", description: "限定 scope；默认当前配置的 defaultScope" },
+        scope: { type: "string", description: "限定 scope；默认按会话或工作区绑定推导" },
         include_expired: { type: "boolean", description: "为 true 时连 pending / superseded 也返回（排历史用；expired 默认就返回）" },
         limit: { type: "number", description: "最多返回几条，默认 20" },
       },
@@ -1345,7 +1394,7 @@ export function apply(ctx, config) {
       description:
         "列出某个 scope 下各 topic 的条目概况（总数 / 已落笔 / 待审 / 过期 / 最近更新），用来决定该读哪张 topic，而不是一次全读。",
       parameters: {
-        scope: { type: "string", description: "哪个 scope；默认取插件配置 defaultScope" },
+        scope: { type: "string", description: "哪个 scope；默认按会话或工作区绑定推导" },
       },
       output: {
         schema,
@@ -1393,7 +1442,7 @@ export function apply(ctx, config) {
       description:
         "按月把条目串起来，回答「上个月我说过什么」这类问题，而不是按主题翻碎块。给 month（YYYY-MM）列该月条目；不给则只给每月条数与主题分布（先看分布再决定读哪个月）。默认不算过期 / 被取代的条目。",
       parameters: {
-        scope: { type: "string", description: "哪个 scope；默认按当前会话绑的卡推" },
+        scope: { type: "string", description: "哪个 scope；默认按会话或工作区绑定推导" },
         month: { type: "string", description: "YYYY-MM；给了就列这个月的条目" },
         topic: { type: "string", description: "只看某个 topic" },
         include_expired: { type: "boolean", description: "为 true 时连过期 / 被取代的也算进月份统计" },
