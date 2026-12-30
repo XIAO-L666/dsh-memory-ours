@@ -286,9 +286,9 @@ export function apply(ctx, config) {
     const name = cleanCardName(input?.name);
     if (!name || name.length > 40) throw cardsHttpError(400, "显示名需要 1–40 个字");
     if (reg0.byName.has(name)) throw cardsHttpError(409, "已有同名角色卡或别名：" + name);
-    const aliases = cleanAliases(input?.aliases);
+    // 与显示名相同的别名没有意义（旧迁移脚本曾写成 aliases:[name]）；直接忽略，不拦保存。
+    const aliases = cleanAliases(input?.aliases).filter((a) => a !== name);
     for (const a of aliases) {
-      if (a === name) throw cardsHttpError(400, "别名不能和显示名相同：" + a);
       if (reg0.byName.has(a)) throw cardsHttpError(409, "别名已被占用：" + a);
     }
     let id = String(input?.id ?? "").trim().toLowerCase();
@@ -323,9 +323,9 @@ export function apply(ctx, config) {
       if (owner && owner !== id) throw cardsHttpError(409, "已有同名角色卡或别名：" + name);
     }
     const oldAliases = Array.isArray(item.aliases) ? item.aliases.map(String) : [];
-    const aliases = input?.aliases !== undefined ? cleanAliases(input.aliases) : oldAliases;
+    // 与显示名相同的别名自动丢弃：旧迁移产物里的 aliases:[旧名] 在第一次保存时自愈。
+    const aliases = (input?.aliases !== undefined ? cleanAliases(input.aliases) : oldAliases).filter((a) => a !== name);
     for (const a of aliases) {
-      if (a === name) throw cardsHttpError(400, "别名不能和显示名相同：" + a);
       const owner = reg0.byName.get(a);
       if (owner && owner !== id) throw cardsHttpError(409, "别名已被别的卡占用：" + a);
     }

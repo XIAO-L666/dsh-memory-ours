@@ -523,7 +523,9 @@ try {
     r = await call("PUT", "/dsh-memory-ours/cards", { id: "ops", aliases: "技术支持" });
     ok(r.status === 409, "PUT /cards 别名撞别的卡 → 409");
     r = await call("PUT", "/dsh-memory-ours/cards", { id: "ops", aliases: "运营" });
-    ok(r.status === 400, "PUT /cards 别名等于显示名 → 400");
+    ok(r.status === 200 && !r.json.cards.find((c) => c.id === "ops").aliases.includes("运营")
+       && !JSON.parse(await readFile(join(eroot, "cards.json"), "utf8")).cards.find((c) => c.id === "ops").aliases.includes("运营"),
+       "PUT /cards 别名等于显示名 → 忽略该别名并落盘去掉（旧迁移数据自愈）");
     r = await call("PUT", "/dsh-memory-ours/cards", { id: "nope", name: "x" });
     ok(r.status === 404, "PUT /cards 不存在的卡 → 404");
     r = await call("POST", "/dsh-memory-ours/bindings", { kind: "session", key: "session-bbbb", card: "翻译员" });

@@ -128,7 +128,8 @@ window.__ModuleLoader__.load({
         var c = null;
         (s.cards || []).forEach(function (x) { if (x.id === id) c = x; });
         setSelId(c ? c.id : null);
-        setDraft(c ? { name: c.name, aliases: (c.aliases || []).join("，"), text: c.text || "" } : { name: "", aliases: "", text: "" });
+        // 旧迁移产物里可能把显示名自己也写进了别名（aliases:[name]），界面不展示这种冗余项。
+        setDraft(c ? { name: c.name, aliases: (c.aliases || []).filter(function (a) { return a && a !== c.name; }).join("，"), text: c.text || "" } : { name: "", aliases: "", text: "" });
         setDirty(false);
         setConfirming(false);
         setPreview(null);
@@ -164,7 +165,8 @@ window.__ModuleLoader__.load({
       function save() {
         if (busy || !selId) return;
         setBusy(true); setErr(""); setNotice("");
-        api("/cards", { method: "PUT", body: JSON.stringify({ id: selId, name: draft.name, aliases: draft.aliases, text: draft.text }) })
+        var sendAliases = String(draft.aliases || "").split(/[,，、\n]/).map(function (x) { return x.trim(); }).filter(function (a) { return a && a !== String(draft.name || "").trim(); });
+        api("/cards", { method: "PUT", body: JSON.stringify({ id: selId, name: draft.name, aliases: sendAliases, text: draft.text }) })
           .then(function (s) { setSnap(s); pick(s, selId); setNotice("已保存。下一次请求就会用新文本（同一会话立即生效）。"); })
           .catch(function (e) { setErr(String((e && e.message) || e)); })
           .then(function () { setBusy(false); });
