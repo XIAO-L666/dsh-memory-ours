@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0 — 2026-12-30
+
+「ours 套件」第一步：角色卡自带，不再依赖 soul-md，记忆与角色卡共用一个数据目录。
+
+- 数据布局：`cards.json` + `cards/<id>.md` + `bindings.json`；scope 目录名即卡 id（`tech` / `ops` / `wechat`）。旧 `entries.jsonl` 里指向 soul-md 卡名的 scope 通过 `bindings.json` 的别名解析，不再依赖 profile 配置正则。
+- 配置 `injectPersona`（默认 `false`）：开启后注册 `ours:persona` section，把当前会话/工作区解析到的角色卡正文原文注入系统提示；`none` 与未绑定都不注入。
+- 新工具 `card_read`：读当前生效的卡（或按 id/名字/别名读指定卡），失败返回 `reason`。
+- 宿主 HTTP API（同源，`/dsh-memory-ours/*`）：`state` / `cards` GET、POST、PUT、DELETE / `bindings` POST；写入串行化、先写临时文件再 rename、路径与别名冲突返回 4xx；依赖 `webServer` 服务（缺失时自动跳过注册）。
+- 浏览器端 `client.js`：侧栏「角色卡」管理页（卡列表、新建/改名/别名/正文、删除二次确认、会话与工作区绑定切换）＋ 会话头部与新会话页的「角色卡」下拉。纯 `React.createElement`，零构建。
+- `package.json`：`exports["./client"]`、`dsh.client.platform="web"`、`files` 加入 `client.js`。
+- `GET /dsh-memory-ours/preview?card=<id|别名|none>`：按已保存内容预览「人设正文 + mem:core」及字数；管理页编辑器底部有「预览注入文本」。
+- 自测新增第 11 节（假 `webServer` 捕获 prefix spec，假 req/res 走完全部 API、预览与错误分支）；总计 171 条断言全过。
+
 ## 0.2.1 — 2026-12-30
 
 - 默认数据目录改为 `$DSH_HOME/memory-ours`，首次访问自动复制旧库。会话和工作区绑定改由根目录的 `bindings.json` 管理，首次初始化可导入旧配置。

@@ -1,9 +1,9 @@
 {
   "name": "dsh-memory-ours",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "license": "MIT",
   "type": "module",
-  "description": "Structured, review-gated long-term memory for DeepSeek Harness: propose/confirm entries, BM25+RRF retrieval, hint/auto injection, and an index-first core prompt section.",
+  "description": "Structured, review-gated long-term memory plus self-hosted persona cards for DeepSeek Harness: propose/confirm entries, BM25+RRF retrieval, hint/auto injection, an index-first core section, and card-based persona binding/injection.",
   "keywords": [
     "dsh",
     "deepseek-harness",
@@ -17,10 +17,13 @@
   },
   "main": "./src/index.js",
   "exports": {
-    ".": "./src/index.js"
+    ".": "./src/index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
   },
   "files": [
     "src",
+    "client.js",
     "cordis.patch.yml",
     "_selftest.mjs",
     "README.md",
@@ -32,6 +35,9 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
     }
   },
   "engines": {

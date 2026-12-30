@@ -9,7 +9,8 @@
 #   B. 已发布到 npm：dependencies 里写版本号，bundles 里加 "dsh-memory-ours"。
 #
 # 注意：本插件的 tools 需要 `agent` 与 `sessionQuery` 服务；
-#       注入层需要 `systemPrompt`，定时投递需要 `schedule`。
+#       注入层需要 `systemPrompt`，定时投递需要 `schedule`，
+#       角色卡管理界面需要 `webServer`（缺失时只跳过 UI 接口，其余照常）。
 - insert:
     - id: memory-ours
       name: 'dsh-memory-ours'
@@ -32,3 +33,7 @@
           maxEntries: 3
           maxChars: 400
           cooldownMinutes: 5
+        # 角色卡（v0.3）：卡片与绑定在同目录 cards.json / cards/<id>.md / bindings.json
+        # 是否把当前会话/工作区绑定的人设正文原文注入系统提示（ours:persona）。
+        # 默认 false（避免与 soul-md 双注）；从 soul-md 切过来时把它设 true，并把 soul-md 的记忆注入关掉。
+        injectPersona: false

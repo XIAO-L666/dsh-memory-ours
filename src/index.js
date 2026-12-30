@@ -22,7 +22,7 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 // "cannot get property sessionQuery without inject"）。它只在 pointer 回原文时用。
 // schedule 同理：notify_session 用到 Host 的 ctx.schedule 服务，不声明就取不到。
 // systemPrompt 同理：注入层的 mem:recall 走 ctx.systemPrompt.context，少声明会在挂载时抛错。
-export const inject = ["tools", "sessionQuery", "schedule", "systemPrompt"];
+export const inject = ["tools", "sessionQuery", "schedule", "systemPrompt", "webServer"];
 
 export const Config = z.object({
   baseDir: z.string().default(""),
@@ -58,6 +58,11 @@ export const Config = z.object({
   // 常驻的应该是线索（哪类事、有多厚、最近动过什么），正文在用到时再取。
   coreMode: z.string().default("index"),
   coreRecentPerTopic: z.number().default(3),
+  // ── ours 套件 v0.3：角色卡（设计草案 handoff\2026-12-30-ours套件设计草案.md）──
+  // 卡片存 $DSH_HOME\memory-ours\cards.json + cards\<id>.md，由本插件自持。
+  //   false（默认，影子期：soul-md 还在注入，不能两边各注一次）
+  //   true  —— 由本插件按 bindings 解析并注入 [ours:persona]（关掉 soul-md 后再开）
+  injectPersona: z.boolean().default(false),
 });
 
 const STATUSES = ["pending", "confirmed", "expired", "superseded"];
@@ -100,6 +105,384 @@ export function apply(ctx, config) {
     return use.replace(/[\\/:*?"<>|\s]+/g, "_");
   };
 
+  // ── 角色卡（ours v0.3）────────────────────────────────────────
+  // 数据：cards.json（注册表）+ cards/<id>.md（人设正文，逐字原样）。
+  // 兼容：没有 cards.json 时 = 迁移前的旧世界，绑定值就是 scope 名（纯名字）。
+  const CARD_ID_RE = /^[a-z][a-z0-9-]{1,31}$/;
+
+  let cardsCache;
+  const cardsOf = () => {
+    try {
+      const file = join(baseDir(), "cards.json");
+      const info = statSync(file, { throwIfNoEntry: false });
+      if (!info) return null;
+      const key = [file, info.ino, info.size, info.mtimeMs, info.ctimeMs].join("|");
+      const now = Date.now();
+      if (cardsCache?.key === key && now - cardsCache.at < 5000) return cardsCache;
+      const data = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+      const list = Array.isArray(data?.cards) ? data.cards : [];
+      const byId = new Map();
+      const byName = new Map();
+      for (const c of list) {
+        if (!c || typeof c.id !== "string" || !CARD_ID_RE.test(c.id) || byId.has(c.id)) continue;
+        const entry = {
+          id: c.id,
+          name: String(c.name ?? c.id),
+          order: Number.isFinite(Number(c.order)) ? Number(c.order) : 0,
+          aliases: Array.isArray(c.aliases) ? c.aliases.map(String) : [],
+        };
+        byId.set(entry.id, entry);
+        if (!byName.has(entry.name)) byName.set(entry.name, entry.id);
+        for (const alias of entry.aliases) if (alias && !byName.has(alias)) byName.set(alias, entry.id);
+      }
+      cardsCache = {
+        key, at: now,
+        list: [...byId.values()].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)),
+        byId, byName,
+      };
+      return cardsCache;
+    } catch {
+      // 读不到 / JSON 坏了：当没有卡。不抛，不拦会话。
+      return null;
+    }
+  };
+
+  // 值（id / 显示名 / 旧中文名 alias）→ 卡 id；找不到回 null。
+  const cardIdFor = (value) => {
+    const v = String(value ?? "").trim();
+    if (!v) return null;
+    const reg = cardsOf();
+    if (!reg) return null;
+    if (reg.byId.has(v)) return v;
+    return reg.byName.get(v) ?? null;
+  };
+
+  let cardTextCache;
+  const cardTextOf = (id) => {
+    try {
+      const reg = cardsOf();
+      if (!reg || !reg.byId.has(id)) return null;
+      const file = join(baseDir(), "cards", `${id}.md`);
+      const info = statSync(file, { throwIfNoEntry: false });
+      if (!info) return null;
+      const key = [file, info.ino, info.size, info.mtimeMs].join("|");
+      const now = Date.now();
+      if (cardTextCache?.key === key && now - cardTextCache.at < 5000) return cardTextCache.text;
+      const text = readFileSync(file, "utf8").replace(/^\uFEFF/, "");
+      cardTextCache = { key, at: now, text };
+      return text;
+    } catch {
+      return null;
+    }
+  };
+
+  // 本会话生效的卡：会话绑定（none 即无卡）优先，其次工作区绑定；旧名字按 alias 认，陈旧绑定不拦路。
+  // 返回 { id, name } 或 null（无卡）。
+  const cardForSync = (exec, claimedCwd) => {
+    const reg = cardsOf();
+    if (!reg) return null;
+    try {
+      const bindings = bindingsOf();
+      if (!bindings) return null;
+      const pick = (value) => {
+        const v = String(value ?? "").trim();
+        if (!v) return undefined;
+        if (v === "none") return null;
+        if (reg.byId.has(v)) return reg.byId.get(v);
+        const id = reg.byName.get(v);
+        return id ? reg.byId.get(id) : undefined;
+      };
+      const s = exec?.agent?.session;
+      const sid = String(typeof s === "string" ? s : s?.id ?? "").trim();
+      if (sid && bindings.sessions.has(sid)) {
+        const hit = pick(bindings.sessions.get(sid));
+        if (hit !== undefined) return hit;
+      }
+      const wk = workspaceKey(s?.header?.cwd ?? s?.cwd ?? claimedCwd);
+      if (wk && bindings.workspaces.has(wk)) {
+        const hit = pick(bindings.workspaces.get(wk));
+        if (hit !== undefined) return hit;
+      }
+    } catch {
+      // fail-open
+    }
+    return null;
+  };
+
+  // 给 systemPrompt.section 用的人设文本：没开 injectPersona / 没卡 / 读不到 → ""。
+  const renderPersona = (assembly) => {
+    try {
+      if (config?.injectPersona !== true) return "";
+      const card = cardForSync(assembly);
+      if (!card) return "";
+      return cardTextOf(card.id) ?? "";
+    } catch {
+      return "";
+    }
+  };
+
+  // ── 角色卡管理 API（ours v0.3 阶段2：给浏览器端「角色卡」页与聊天头部下拉用）──────
+  // 只有一份数据：cards.json + cards/<id>.md + bindings.json。所有写操作串行化。
+  const cardsHttpError = (status, message) => Object.assign(new Error(message), { status });
+  let cardsWriteQueue = Promise.resolve();
+  const cardsWithLock = (fn) => {
+    const run = cardsWriteQueue.then(fn, fn);
+    cardsWriteQueue = run.then(() => undefined, () => undefined);
+    return run;
+  };
+  const cleanCardName = (v) => String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  const cleanAliases = (v) => {
+    const arr = Array.isArray(v) ? v : String(v ?? "").split(/[,，、\n]/);
+    const out = [];
+    for (const a of arr) {
+      const t = cleanCardName(a).slice(0, 40);
+      if (t && !out.includes(t)) out.push(t);
+    }
+    return out;
+  };
+  const readCardsRegistryFile = () => {
+    const data = JSON.parse(readFileSync(join(baseDir(), "cards.json"), "utf8").replace(/^\uFEFF/, ""));
+    return { version: 1, cards: Array.isArray(data?.cards) ? data.cards : [] };
+  };
+  const writeCardsRegistryFile = (data) => {
+    const dir = baseDir();
+    mkdirSync(join(dir, "cards"), { recursive: true });
+    const tmp = join(dir, `.cards-${process.pid}-${Date.now()}.json`);
+    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+    renameSync(tmp, join(dir, "cards.json"));
+  };
+  const readRawBindings = () => {
+    try {
+      const raw = JSON.parse(readFileSync(join(baseDir(), "bindings.json"), "utf8").replace(/^\uFEFF/, ""));
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+    } catch {}
+    return {};
+  };
+  const cardsSnapshot = () => {
+    const reg = cardsOf();
+    const rawB = readRawBindings();
+    const mapOf = (o) => (o && typeof o === "object" && !Array.isArray(o) ? o : {});
+    let workspaceList = [];
+    try {
+      const list = typeof ctx?.get === "function" ? ctx.get("workspaceRegistry")?.list?.() : undefined;
+      if (Array.isArray(list)) workspaceList = list.map((w) => ({ path: String(w?.path ?? ""), title: String(w?.title ?? "") })).filter((w) => w.path);
+    } catch {}
+    return {
+      ok: true,
+      registry: Boolean(reg),
+      cards: (reg?.list ?? []).map((c) => {
+        const text = cardTextOf(c.id);
+        return { id: c.id, name: c.name, order: c.order, aliases: c.aliases, text: text ?? "", missingText: text === null };
+      }),
+      bindings: { sessions: mapOf(rawB.sessions), workspaces: mapOf(rawB.workspaces) },
+      workspaceList,
+      settings: { injectPersona: config?.injectPersona === true, defaultScope: String(config?.defaultScope ?? "global"), baseDir: baseDir() },
+    };
+  };
+  const cardsCreate = (input) => cardsWithLock(() => {
+    const reg0 = cardsOf();
+    if (!reg0) throw cardsHttpError(409, "还没有 cards.json：先运行迁移脚本 tools/migrate-cards-to-ours.mjs");
+    const data = readCardsRegistryFile();
+    const name = cleanCardName(input?.name);
+    if (!name || name.length > 40) throw cardsHttpError(400, "显示名需要 1–40 个字");
+    if (reg0.byName.has(name)) throw cardsHttpError(409, "已有同名角色卡或别名：" + name);
+    const aliases = cleanAliases(input?.aliases);
+    for (const a of aliases) {
+      if (a === name) throw cardsHttpError(400, "别名不能和显示名相同：" + a);
+      if (reg0.byName.has(a)) throw cardsHttpError(409, "别名已被占用：" + a);
+    }
+    let id = String(input?.id ?? "").trim().toLowerCase();
+    const taken = (x) => reg0.byId.has(x) || data.cards.some((c) => c?.id === x);
+    if (id) {
+      if (!CARD_ID_RE.test(id)) throw cardsHttpError(400, "ID 需匹配 [a-z][a-z0-9-]{1,31}（2–32 位小写字母/数字/-）");
+      if (taken(id)) throw cardsHttpError(409, "ID 已存在：" + id);
+    } else {
+      let n = 0;
+      do { id = "card-" + Math.random().toString(36).slice(2, 6); n++; } while (taken(id) && n < 50);
+    }
+    const order = data.cards.reduce((m, c) => Math.max(m, Number(c?.order) || 0), 0) + 1;
+    data.cards.push({ id, name, order, aliases });
+    mkdirSync(join(baseDir(), "cards"), { recursive: true });
+    writeFileSync(join(baseDir(), "cards", `${id}.md`), String(input?.text ?? ""), "utf8");
+    writeCardsRegistryFile(data);
+    cardsCache = undefined;
+    cardTextCache = undefined;
+    return cardsSnapshot();
+  });
+  const cardsUpdate = (input) => cardsWithLock(() => {
+    const id = String(input?.id ?? "").trim();
+    const reg0 = cardsOf();
+    if (!reg0 || !reg0.byId.has(id)) throw cardsHttpError(404, "没有这张卡：" + id);
+    const data = readCardsRegistryFile();
+    const item = data.cards.find((c) => c && c.id === id);
+    if (!item) throw cardsHttpError(404, "cards.json 里找不到：" + id);
+    const name = cleanCardName(input?.name ?? item.name);
+    if (!name || name.length > 40) throw cardsHttpError(400, "显示名需要 1–40 个字");
+    if (name !== item.name) {
+      const owner = reg0.byName.get(name);
+      if (owner && owner !== id) throw cardsHttpError(409, "已有同名角色卡或别名：" + name);
+    }
+    const oldAliases = Array.isArray(item.aliases) ? item.aliases.map(String) : [];
+    const aliases = input?.aliases !== undefined ? cleanAliases(input.aliases) : oldAliases;
+    for (const a of aliases) {
+      if (a === name) throw cardsHttpError(400, "别名不能和显示名相同：" + a);
+      const owner = reg0.byName.get(a);
+      if (owner && owner !== id) throw cardsHttpError(409, "别名已被别的卡占用：" + a);
+    }
+    item.name = name;
+    item.aliases = aliases;
+    if (typeof input?.text === "string") {
+      mkdirSync(join(baseDir(), "cards"), { recursive: true });
+      writeFileSync(join(baseDir(), "cards", `${id}.md`), input.text, "utf8");
+    }
+    writeCardsRegistryFile(data);
+    cardsCache = undefined;
+    cardTextCache = undefined;
+    return cardsSnapshot();
+  });
+  const cardsDelete = (input) => cardsWithLock(() => {
+    const id = String(input?.id ?? "").trim();
+    const reg0 = cardsOf();
+    if (!reg0 || !reg0.byId.has(id)) throw cardsHttpError(404, "没有这张卡：" + id);
+    const data = readCardsRegistryFile();
+    data.cards = data.cards.filter((c) => !(c && c.id === id));
+    writeCardsRegistryFile(data);
+    try { rmSync(join(baseDir(), "cards", `${id}.md`), { force: true }); } catch {}
+    // 指向这张卡的绑定一并清掉；条目目录与条目保留不删（防误删记忆，可手工恢复）
+    try {
+      const raw = readRawBindings();
+      let changed = false;
+      for (const kind of ["sessions", "workspaces"]) {
+        const map = raw?.[kind];
+        if (!map || typeof map !== "object") continue;
+        for (const [k, v] of Object.entries(map)) {
+          const val = String(v ?? "");
+          if (val === id || reg0.byName.get(val) === id) { delete map[k]; changed = true; }
+        }
+      }
+      if (changed) writeFileSync(join(baseDir(), "bindings.json"), JSON.stringify(raw, null, 2) + "\n", "utf8");
+    } catch {}
+    cardsCache = undefined;
+    cardTextCache = undefined;
+    bindingCache = undefined;
+    return cardsSnapshot();
+  });
+  const cardsSetBinding = (input) => cardsWithLock(() => {
+    const kind = input?.kind === "workspace" ? "workspaces" : input?.kind === "session" ? "sessions" : "";
+    if (!kind) throw cardsHttpError(400, "kind 只能是 session 或 workspace");
+    const keyRaw = String(input?.key ?? "").trim();
+    if (!keyRaw) throw cardsHttpError(400, "缺少绑定对象");
+    let card = String(input?.card ?? "").trim();
+    if (card && card !== "none") {
+      const id = cardIdFor(card);
+      if (!id) throw cardsHttpError(400, "没有这张卡：" + card);
+      card = id;
+    }
+    const raw = readRawBindings();
+    if (!raw[kind] || typeof raw[kind] !== "object" || Array.isArray(raw[kind])) raw[kind] = {};
+    if (kind === "workspaces") {
+      const want = workspaceKey(keyRaw);
+      if (!want) throw cardsHttpError(400, "工作区路径不合法");
+      let existing = Object.keys(raw[kind]).find((k) => workspaceKey(k) === want);
+      if (existing === undefined) existing = keyRaw;
+      if (card) raw[kind][existing] = card; else delete raw[kind][existing];
+    } else {
+      if (card) raw[kind][keyRaw] = card; else delete raw[kind][keyRaw];
+    }
+    writeFileSync(join(baseDir(), "bindings.json"), JSON.stringify(raw, null, 2) + "\n", "utf8");
+    bindingCache = undefined;
+    return cardsSnapshot();
+  });
+  const readCardsBody = (req) => new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > 2_000_000) { reject(cardsHttpError(413, "请求体太大")); try { req.destroy(); } catch {} return; }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      try {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch { reject(cardsHttpError(400, "请求体不是合法 JSON")); }
+    });
+    req.on("error", (e) => reject(e));
+  });
+  const cardsHttpHandler = async (req, res) => {
+    const send = (status, obj) => {
+      try {
+        res.statusCode = status;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store");
+        res.end(JSON.stringify(obj));
+      } catch {}
+    };
+    try {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      const sub = url.pathname.replace(/^\/dsh-memory-ours/, "").replace(/\/+$/, "") || "/";
+      const method = String(req.method ?? "GET").toUpperCase();
+      if (method === "GET" && sub === "/state") return send(200, cardsSnapshot());
+      if (method === "POST" && sub === "/cards") return send(200, await cardsCreate(await readCardsBody(req)));
+      if (method === "PUT" && sub === "/cards") return send(200, await cardsUpdate(await readCardsBody(req)));
+      if (method === "DELETE" && sub === "/cards") return send(200, await cardsDelete({ id: url.searchParams.get("id") ?? "" }));
+      if (method === "POST" && sub === "/bindings") return send(200, await cardsSetBinding(await readCardsBody(req)));
+      if (method === "GET" && sub === "/preview") return send(200, cardsPreview(url.searchParams.get("card") ?? ""));
+      return send(404, { ok: false, message: "not found" });
+    } catch (err) {
+      send(Number(err?.status) || 500, { ok: false, message: String(err?.message ?? err) });
+    }
+  };
+  // 预览：某个会话/工作区绑到这张卡（或 none）时，本轮会注入的人设正文 + mem:core（按已保存的内容算）
+  const cardsPreview = (wantRaw) => {
+    const want = String(wantRaw ?? "").trim();
+    let card = "";
+    if (want && want !== "none") {
+      const id = cardIdFor(want);
+      if (!id) throw cardsHttpError(400, "没有这张卡：" + want);
+      card = id;
+    } else if (want === "none") {
+      card = "none";
+    }
+    const c = coreCfg();
+    const coreScope = card && card !== "none" ? card : String(config?.defaultScope ?? "global");
+    let core = { enabled: Boolean(c.enabled), scope: coreScope, text: "", chars: 0, total: 0, shown: 0, mode: c.mode };
+    if (c.enabled) {
+      try {
+        const r = renderCoreSync(coreScope, c.maxChars, c.mode, c.recent);
+        core = Object.assign(core, { text: r?.text ?? "", chars: (r?.text ?? "").length, total: r?.total ?? 0, shown: r?.shown ?? 0 });
+      } catch {
+        // 预览读不到 core 就只展示人设部分
+      }
+    }
+    const personaEnabled = config?.injectPersona === true;
+    let ptext = "";
+    if (personaEnabled && card && card !== "none") {
+      const t = cardTextOf(card);
+      if (typeof t === "string") ptext = t;
+    }
+    const assembled = [ptext, core.text].filter(Boolean).join("\n\n");
+    return {
+      ok: true,
+      cardId: card && card !== "none" ? card : null,
+      injectPersona: personaEnabled,
+      persona: { text: ptext, chars: ptext.length },
+      core,
+      assembled,
+      chars: assembled.length,
+    };
+  };
+  try {
+    const web = ctx?.webServer ?? (typeof ctx?.get === "function" ? ctx.get("webServer") : undefined);
+    if (web && typeof web.register === "function") {
+      const spec = { kind: "prefix", path: "/dsh-memory-ours", handler: (req, res) => cardsHttpHandler(req, res) };
+      if (typeof ctx.effect === "function") ctx.effect(() => web.register(spec), "memory-ours: cards api");
+      else web.register(spec);
+    }
+  } catch (err) {
+    try { ctx?.logger?.warn?.("[memory-ours] 卡片接口注册失败：" + String(err)); } catch {}
+  }
+
   // 只在首次创建绑定文件时导入旧配置。先按插件缩进切段，兼容 insert 下的嵌套列表。
   const importProfile = (yaml, bindings) => {
     const lines = yaml.split(/\r?\n/);
@@ -136,7 +519,7 @@ export function apply(ctx, config) {
       const t = /^\s*(session-[0-9a-zA-Z-]+)\s*:\s*(.+?)\s*$/.exec(line);
       if (!t) continue;
       const value = valueOf(t[2]);
-      if (value && value !== "none") bindings.sessions[t[1]] = value;
+      if (value) bindings.sessions[t[1]] = value;
     }
     const workspaces = /^\s*workspaces:[ \t]*(?:#.*)?\n((?:[ \t]{6,}.+(?:\n|$))*)/m.exec(seg[1]);
     for (const line of (workspaces?.[1] ?? "").split("\n")) {
@@ -144,7 +527,7 @@ export function apply(ctx, config) {
       if (!pair) continue;
       const path = valueOf(pair[1]).replace(/\\\\/g, "\\");
       const value = valueOf(pair[2]);
-      if (path && value && value !== "none") bindings.workspaces[path] = value;
+      if (path && value) bindings.workspaces[path] = value;
     }
   };
 
@@ -215,16 +598,28 @@ export function apply(ctx, config) {
   };
 
   // 同步装配（包括未触发 claimed 的定时提醒）和异步工具共用同一份快照。
+  // 两代规则：
+  //   有 cards.json（ours v0.3）→ 绑定值按卡 id / 旧名 alias 解析；none 或无卡落 defaultScope
+  //   没有 cards.json（迁移前）  → 旧行为：绑定值本身就是 scope 名（none 视同没绑）
   const scopeForSync = (explicitScope, exec, claimedCwd) => {
     const explicit = String(explicitScope ?? "").trim();
-    if (explicit) return sanitizeScope(explicit);
-    const bindings = bindingsOf();
+    if (explicit) {
+      const cardId = cardIdFor(explicit);
+      return sanitizeScope(cardId || explicit);
+    }
     try {
+      if (cardsOf()) {
+        const card = cardForSync(exec, claimedCwd);
+        return sanitizeScope(card ? card.id : "");
+      }
+      const bindings = bindingsOf();
       const s = exec?.agent?.session;
       const sid = String(typeof s === "string" ? s : s?.id ?? "").trim();
       const sessionScope = bindings?.sessions.get(sid);
-      if (sessionScope) return sanitizeScope(sessionScope);
-      return sanitizeScope(bindings?.workspaces.get(workspaceKey(s?.header?.cwd ?? s?.cwd ?? claimedCwd)));
+      if (sessionScope && sessionScope !== "none") return sanitizeScope(sessionScope);
+      const workspaceScope = bindings?.workspaces.get(workspaceKey(s?.header?.cwd ?? s?.cwd ?? claimedCwd));
+      if (workspaceScope && workspaceScope !== "none") return sanitizeScope(workspaceScope);
+      return sanitizeScope("");
     } catch {
       return sanitizeScope("");
     }
@@ -885,6 +1280,60 @@ export function apply(ctx, config) {
   } catch {
     // 老内核不支持：安静降级
   }
+
+  // ── 人设注入（ours v0.3）：与 soul-md 的 soul:persona 同位置、同格式（卡原文直出）──
+  // 影子期 config.injectPersona=false 时返回 ""，不会与 soul-md 双注入；section 恒注册，配置热切即可开关。
+  try {
+    ctx.systemPrompt.section({
+      name: "ours:persona",
+      order: 0,
+      interpolate: false,
+      text: renderPersona,
+    });
+  } catch {
+    // 老内核没有 section：人设注入降级为无，不影响记忆工具
+  }
+
+  // ── 工具 0a：读角色卡（只读；本会话生效的卡，或按 id/名指定）──
+  ctx.tools.register(
+    defineTool({
+      name: "card_read",
+      description:
+        "只读：读角色卡。不带参数读本会话当前生效的卡（id、显示名、正文原文）；带 id 读指定卡（id 或显示名都认）。没有卡时返回 found=false。不写任何东西。",
+      parameters: {
+        id: { type: "string", description: "可选：卡 id 或显示名；缺省按本会话/工作区绑定解析" },
+      },
+      output: {
+        schema,
+        render: (_args, v) => {
+          if (!v.found) return [{ type: "text", text: `没有找到角色卡（${v.reason ?? "no-card"}）。` }];
+          return [{ type: "text", text: `card id=${v.id} name=${v.name} source=${v.source} chars=${v.chars}\n\n${v.text}` }];
+        },
+      },
+      isConcurrencySafe: () => true,
+      async execute(args, exec) {
+        const reg = cardsOf();
+        if (!reg) return { found: false, reason: "no-cards-registry" };
+        let card = null;
+        let source = "binding";
+        if (args?.id) {
+          const id = cardIdFor(args.id);
+          if (!id) return { found: false, reason: "unknown-card" };
+          card = reg.byId.get(id);
+          source = "lookup";
+        } else {
+          card = cardForSync(exec);
+          if (!card) return { found: false, reason: "unbound-or-none" };
+        }
+        const text = cardTextOf(card.id);
+        if (text === null || text === undefined) {
+          return { found: false, reason: "card-text-missing", id: card.id, name: card.name };
+        }
+        return { found: true, id: card.id, name: card.name, source, text, chars: text.length };
+      },
+      presentCall: (args) => ({ card: "generic", title: "Read role card", kind: "other", rawInput: args }),
+    }),
+  );
 
   // ── 工具 0b：预览 core 段（只读，影子期用来看渲染结果）──
   ctx.tools.register(

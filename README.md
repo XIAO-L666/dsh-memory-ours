@@ -77,6 +77,7 @@ cp -r dsh-memory-ours "$DSH_HOME/profiles/<profile>/vendor/"
 | `injection.cooldownMinutes` | `5` | 同 scope + 同 topic 的冷却（避免连续几轮刷同一条） |
 | `techSessionId` | `""` | `notify_session` 的默认目标；空则必须显式传 |
 | `notifyMinAheadSeconds` | `120` | 投递最少提前多少秒 |
+| `injectPersona` | `false` | 是否把会话/工作区绑定的角色卡正文作为 `ours:persona` 注入系统提示（默认关，避免与 soul-md 双注） |
 
 ## 工具
 
@@ -95,6 +96,27 @@ cp -r dsh-memory-ours "$DSH_HOME/profiles/<profile>/vendor/"
 | `mem_entries_rank` | 只读：这一轮会命中什么、走哪条路、会不会真注入 |
 | `mem_entries_core` | 只读：常驻段渲染出来长什么样（开 `injectCore` 前先看） |
 | `notify_session` | 跨会话投递（走 Host 原生调度器，最快约 2 分钟） |
+| `card_read` | 只读：读当前会话生效的角色卡（或按 `id` 读指定卡） |
+
+## 角色卡（v0.3 起自带，不再依赖 soul-md）
+
+角色卡和记忆条目住在同一个数据目录里：
+
+```
+$DSH_HOME/memory-ours/
+  cards.json          卡列表：id / name / order / aliases
+  cards/<id>.md       每张卡的正文（原样注入，不插值）
+  bindings.json       sessions: { sessionId → 卡 id | "none" }；workspaces: { 路径 → 卡 id | "none" }
+  <scope>/entries.jsonl
+```
+
+- **绑定优先级**：显式 scope > 会话绑定 > 工作区绑定（Windows 路径按大小写/分隔符归一）> `defaultScope`。卡的名字或别名都可以当绑定值，解析成卡 id 后，scope 目录名就是卡 id。
+- **`none`**：这个会话/工作区不注入人设；记忆回落 `defaultScope`。
+- **人设注入**：`injectPersona: true` 时注册 `ctx.systemPrompt.section({ name: "ours:persona", order: 0, interpolate: false })`，正文取当前解析到的卡的 `cards/<id>.md` 原文；不会把旧名/绑定值当字符串注进去。默认关。
+- **管理界面**：侧栏「角色卡」页（增删改卡、别名、正文，「预览注入文本」看已保存的人设 + mem:core 与字数，列已有会话绑定与工作区绑定并可切换、可手输 session id 新增）＋ 聊天头部/新会话页的「角色卡」下拉。纯 React 手写、零构建，宿主侧同源 API：`GET /dsh-memory-ours/state`、`POST /dsh-memory-ours/cards`、`PUT /dsh-memory-ours/cards`、`DELETE /dsh-memory-ours/cards?id=`、`POST /dsh-memory-ours/bindings`、`GET /dsh-memory-ours/preview?card=`（需要 Host 提供 `webServer` 服务；没有则只不注册接口，其余功能不变）。
+- **改卡**：改显示名不动 id，旧名留在 `aliases` 里即可让已有绑定继续生效；保存即写盘（先写临时文件再 rename）。删卡会删注册项、`cards/<id>.md` 和指向它的绑定，**条目目录保留不删**。
+- **从旧库迁移**：`tools/migrate-cards-to-ours.mjs` 把 soul-md 的卡/绑定/scope 目录拷进 ours（先 `--dry-run`）；条目 scope 目录 `技术支持→tech`、`B站运营→ops`、`微信小助手→wechat`，`global` 与已归档不搬。迁移前会把整个数据目录备份成 `memory-ours-migrate-backup-<stamp>`。
+- **部署 UI 改动需要重启 DSH**（客户端 bundle 只在启动时加载）；改 `config.injectPersona` 等配置是热加载的。
 
 ## 注入是怎么进 prompt 的
 
@@ -113,7 +135,7 @@ npm test        # = node _selftest.mjs
 
 ## 兼容性
 
-- DSH `0.2.2-rc.x`（用到 `systemPrompt.context`、`agent/inbox/claimed`、`schedule.create`、`sessionQuery.filterEvents`）。
+- DSH `0.2.2-rc.x` 起（用到 `systemPrompt.context`、`agent/inbox/claimed`、`schedule.create`、`sessionQuery.filterEvents`）；在 `0.4.0-rc.1` 上验证过 `webServer.register`（prefix 路由）与 `dsh.client` 前端加载。
 - 需要 Host 提供 `@deepseek-ai/dsh-tools`；不需要额外依赖，纯 Node 内置模块。
 
 ## 许可

@@ -299,7 +299,8 @@ try {
   await writeFile(join(root, data), "new\n");
   ok(apply({ home }, {}).baseDir() === root && await readFile(join(root, data), "utf8") === "new\n", "重启不覆盖已迁移数据");
   const seeded = JSON.parse(await readFile(file, "utf8"));
-  ok(Object.keys(seeded.sessions).length === 3 && seeded.sessions[session] === "tech", "只导入目标配置的有效会话");
+  ok(Object.keys(seeded.sessions).length === 4 && seeded.sessions[session] === "tech"
+     && seeded.sessions["session-cccccccc-3333-4333-8333-333333333333"] === "none", "导入四条会话绑定（含显式 none）");
   ok(seeded.workspaces[cwd] === "微信小助手" && await api.scopeFor("", workspaceOnly) === "微信小助手", "导入工作区，兼容 Windows 大小写与分隔符");
   ok(await api.scopeFor("manual", exec) === "manual" && api.scopeForSync("manual", exec) === "manual", "显式 scope 覆盖两种绑定");
   await writeFile(patch, FIXTURE.replace(": tech", ": changed"));
@@ -320,7 +321,7 @@ try {
   const registered = {}, prompts = {}, claims = [];
   plugin.apply({
     tools: { register(t) { registered[t.name] = t; } },
-    systemPrompt: { context(p) { prompts[p.name] = p; } },
+    systemPrompt: { context(p) { prompts[p.name] = p; }, section(p) { prompts[p.name] = p; } },
     on(event, handler) { if (event === "agent/inbox/claimed") claims.push(handler); },
   }, { baseDir: root, injectCore: true });
   for (const scope of ["修复", "重绑"]) {
@@ -334,6 +335,91 @@ try {
   ok(prompts["mem:core"].text(assembly).startsWith("[memory-core] 修复 已确认 1 条"), "装配只有 ID 时保留 claimed 的工作区");
   await writeFile(file, JSON.stringify({ sessions: { [session]: "重绑" } }));
   ok(prompts["mem:core"].text(assembly).startsWith("[memory-core] 重绑 已确认 1 条"), "重新绑定后装配不复用旧 scope");
+
+  // ── 10. ours v0.3：角色卡（cards.json + cards/<id>.md）、绑定解析与人设注入 ──
+  console.log("10) ours v0.3 角色卡");
+  {
+    const croot = join(tmp, "cards-root");
+    await mkdir(join(croot, "cards"), { recursive: true });
+    const registry = (nameOverride = {}) => ({
+      version: 1,
+      cards: [
+        { id: "tech", name: nameOverride.tech ?? "技术支持", order: 0, aliases: ["技术支持"] },
+        { id: "ops", name: nameOverride.ops ?? "B站运营", order: 1, aliases: ["B站运营"] },
+        { id: "wechat", name: "微信小助手", order: 2, aliases: ["微信小助手"] },
+      ],
+    });
+    await writeFile(join(croot, "cards.json"), JSON.stringify(registry(), null, 2));
+    await writeFile(join(croot, "cards", "tech.md"), "你是技术支持。\n");
+    await writeFile(join(croot, "cards", "ops.md"), "你是运营。\n");
+    await writeFile(join(croot, "cards", "wechat.md"), "你是微信小助手。\n");
+    for (const [dir, line] of [["tech", "m-1"], ["ops", "m-2"], ["global", null]]) {
+      await mkdir(join(croot, dir), { recursive: true });
+      await writeFile(join(croot, dir, "entries.jsonl"),
+        line ? JSON.stringify({ id: line, status: "confirmed", topic: "tech", content: line }) + "\n" : "");
+    }
+    const S_TECH = "session-11111111-1111-4111-8111-111111111111";
+    const S_OPS = "session-22222222-2222-4222-8222-222222222222";
+    const S_NONE = "session-33333333-3333-4333-8333-333333333333";
+    const W = "E:\\wechatdsh";
+    await writeFile(join(croot, "bindings.json"), JSON.stringify({
+      sessions: { [S_TECH]: "tech", [S_OPS]: "B站运营", [S_NONE]: "none" },
+      workspaces: { [W]: "wechat" },
+    }));
+    const registered2 = {}, prompts2 = {};
+    const p2 = await import("data:text/javascript;base64," + Buffer.from(runtime).toString("base64"));
+    p2.apply({
+      tools: { register(t) { registered2[t.name] = t; } },
+      systemPrompt: { context(p) { prompts2[p.name] = p; }, section(p) { prompts2[p.name] = p; } },
+      on() {},
+    }, { baseDir: croot, injectCore: true, injectPersona: true });
+    const execOf = (sid, cwd) => ({ agent: { session: { id: sid, header: { cwd } } } });
+    const persona = prompts2["ours:persona"];
+    ok(!!persona && persona.order === 0 && persona.interpolate === false, "注册 ours:persona section（order 0，不插值）");
+    ok(persona.text(execOf(S_TECH)) === "你是技术支持。\n", "会话绑 tech → 注入 cards/tech.md 原文（含换行）");
+    ok(persona.text(execOf("session-unknown")) === "", "无绑定会话不注入人设（fail-open）");
+    ok(persona.text(execOf(S_NONE)) === "", "显式 none 不注入人设");
+    ok(persona.text(execOf("session-new", W.toLowerCase() + "\\")) === "你是微信小助手。\n", "工作区绑定按大小写/路径归一命中");
+    const idx = await registered2.mem_entries_index.execute({}, execOf(S_OPS));
+    ok(idx.scope === "ops" && idx.total === 1, "旧中文绑定名 B站运营 解析成 id ops（记忆目录 ops）");
+    const byAlias = await registered2.mem_entries_index.execute({ scope: "B站运营" }, execOf(S_TECH));
+    ok(byAlias.scope === "ops" && byAlias.total === 1, "显式 scope 传旧名同样映射到 ops");
+    const noneMem = await registered2.mem_entries_index.execute({}, execOf(S_NONE));
+    ok(noneMem.scope === "global" && noneMem.total === 0, "none：不注入人设，记忆回落 defaultScope(global)");
+    const wsMem = await registered2.mem_entries_index.execute({}, execOf("session-new", W));
+    ok(wsMem.scope === "wechat", "工作区默认卡同时决定记忆 scope");
+    const card = await registered2.card_read.execute({}, execOf(S_TECH));
+    ok(card.found === true && card.id === "tech" && card.name === "技术支持" && card.text === "你是技术支持。\n" && card.source === "binding", "card_read 读本会话生效的卡");
+    const card2 = await registered2.card_read.execute({ id: "B站运营" }, execOf(S_TECH));
+    ok(card2.found === true && card2.id === "ops" && card2.source === "lookup", "card_read 可按显示名读指定卡");
+    const card3 = await registered2.card_read.execute({ id: "nope" }, execOf(S_TECH));
+    ok(card3.found === false, "card_read 不存在的卡 found=false");
+    // injectPersona=false（默认）：同一份数据也不注入，避免与 soul-md 双注
+    const prompts3 = {};
+    const p3 = await import("data:text/javascript;base64," + Buffer.from(runtime).toString("base64"));
+    p3.apply({
+      tools: { register() {} },
+      systemPrompt: { context(p) { prompts3[p.name] = p; }, section(p) { prompts3[p.name] = p; } },
+      on() {},
+    }, { baseDir: croot });
+    ok(prompts3["ours:persona"].text(execOf(S_TECH)) === "", "injectPersona 默认 false（影子期不注入）");
+    // 显示名可改：改 name 不动 id，绑定（旧名 alias）仍落到 tech
+    await writeFile(join(croot, "cards.json"), JSON.stringify(registry({ tech: "技术支持·新" }), null, 2));
+    ok((await registered2.card_read.execute({}, execOf(S_TECH))).id === "tech"
+       && (await registered2.mem_entries_index.execute({}, execOf(S_TECH))).scope === "tech", "改显示名不影响 id 与绑定");
+    // 卡片正文缺失：人设注入为空、card_read 报 card-text-missing，其余照旧
+    await rm(join(croot, "cards", "ops.md"));
+    ok(persona.text(execOf(S_OPS)) === "", "卡正文缺失时人设注入为空");
+    const missing = await registered2.card_read.execute({}, execOf(S_OPS));
+    ok(missing.found === false && missing.reason === "card-text-missing", "card_read 报 card-text-missing");
+    // cards.json 坏掉：不崩，退回旧世界（scope 名就是绑定值字面量）
+    await writeFile(join(croot, "cards.json"), "{");
+    ok(persona.text(execOf(S_TECH)) === "", "cards.json 损坏时人设注入为空不崩");
+    const broken = await registered2.mem_entries_index.execute({}, execOf(S_TECH));
+    ok(broken.scope === "tech", "cards.json 损坏时工具不崩（退回字面量 scope）");
+    const brokenCard = await registered2.card_read.execute({}, execOf(S_TECH));
+    ok(brokenCard.found === false && brokenCard.reason === "no-cards-registry", "cards.json 损坏时 card_read 返回 no-cards-registry");
+  }
 
   const clean = join(tmp, "clean");
   const custom = join(tmp, "custom");
@@ -352,6 +438,137 @@ try {
   ok(retry.baseDir() === retryOld && (await readdir(retryHome)).length === 1, "复制失败仍可用旧库，无半成品");
   ctx.fail = false;
   ok(await readFile(join(retry.baseDir(), "log"), "utf8") === "ok" && retry.baseDir() === join(retryHome, "memory-ours"), "同一实例可重试迁移");
+
+  // ── 11. ours v0.3 角色卡管理 HTTP API（假 webServer 捕获 prefix spec，假 req/res 走全流程）──
+  console.log("11) 角色卡 HTTP API");
+  {
+    const { EventEmitter } = await import("node:events");
+    const eroot = join(tmp, "cards-http");
+    await mkdir(join(eroot, "cards"), { recursive: true });
+    await mkdir(join(eroot, "ops"), { recursive: true });
+    await writeFile(join(eroot, "cards.json"), JSON.stringify({
+      version: 1,
+      cards: [
+        { id: "tech", name: "技术支持", order: 0, aliases: [] },
+        { id: "ops", name: "B站运营", order: 1, aliases: ["B站运营"] },
+      ],
+    }, null, 2));
+    await writeFile(join(eroot, "cards", "tech.md"), "你是技术支持。\n");
+    await writeFile(join(eroot, "cards", "ops.md"), "你是运营。\n");
+    await writeFile(join(eroot, "ops", "entries.jsonl"), JSON.stringify({ id: "m-x", status: "confirmed", topic: "ops", content: "运营条目" }) + "\n");
+    await writeFile(join(eroot, "bindings.json"), JSON.stringify({ sessions: { "session-aaaa": "ops" }, workspaces: { "E:\\proj": "ops" } }));
+    let spec = null;
+    const reg3 = {}, prompts4 = {};
+    const p4 = await import("data:text/javascript;base64," + Buffer.from(runtime).toString("base64"));
+    const api4 = p4.apply({
+      tools: { register(t) { reg3[t.name] = t; } },
+      systemPrompt: { context(p) { prompts4[p.name] = p; }, section(p) { prompts4[p.name] = p; } },
+      on() {},
+      webServer: { register(s) { spec = s; return () => {}; } },
+    }, { baseDir: eroot, injectPersona: true });
+    ok(!!spec && spec.kind === "prefix" && spec.path === "/dsh-memory-ours", "注册 webServer prefix 路由 /dsh-memory-ours");
+    const call = async (method, url, body, raw) => {
+      const req = new EventEmitter();
+      req.method = method; req.url = url; req.destroy = () => {};
+      let done; const fin = new Promise((r) => { done = r; });
+      const res = { statusCode: 200, headers: {}, setHeader(k, v) { this.headers[k.toLowerCase()] = v; }, end(s) { this.body = s; done(); } };
+      const running = Promise.resolve(spec.handler(req, res));
+      if (raw !== undefined) req.emit("data", Buffer.from(raw));
+      else if (body !== undefined) req.emit("data", Buffer.from(JSON.stringify(body)));
+      req.emit("end");
+      await running;
+      await fin;
+      let json = null; try { json = JSON.parse(res.body); } catch {}
+      return { status: res.statusCode, json, headers: res.headers };
+    };
+    let r = await call("GET", "/dsh-memory-ours/state");
+    ok(r.status === 200 && r.json.ok === true && r.json.registry === true && r.json.cards.length === 2
+       && r.json.cards[1].text === "你是运营。\n" && r.json.settings.injectPersona === true
+       && r.headers["cache-control"] === "no-store", "GET /state 返回卡列表、正文、绑定与开关");
+    r = await call("POST", "/dsh-memory-ours/cards", { name: "译文助手", aliases: "翻译，译文、译者, 翻译", text: "你是译者。\n" });
+    const made = r.json.cards.find((c) => c.name === "译文助手");
+    ok(r.status === 200 && !!made && /^card-[a-z0-9]{4}$/.test(made.id) && made.aliases.join("|") === "翻译|译文|译者"
+       && made.order === 2 && await readFile(join(eroot, "cards", made.id + ".md"), "utf8") === "你是译者。\n", "POST /cards 新建：自动 ID、别名去重拆分、order 递增、正文落盘");
+    r = await call("POST", "/dsh-memory-ours/cards", { name: "技术支持", text: "x" });
+    ok(r.status === 409 && /同名/.test(r.json.message), "POST /cards 显示名与已有卡冲突 → 409");
+    r = await call("POST", "/dsh-memory-ours/cards", { name: "译员", id: "translator", aliases: ["翻译员"], text: "v1" });
+    ok(r.status === 200 && r.json.cards.some((c) => c.id === "translator" && c.name === "译员") && r.json.cards.length === 4, "POST /cards 支持自定义 ID");
+    r = await call("POST", "/dsh-memory-ours/cards", { name: "x", id: "Bad_ID", text: "" });
+    ok(r.status === 400, "POST /cards ID 不合规 → 400");
+    r = await call("POST", "/dsh-memory-ours/cards", { name: "x", id: "translator", text: "" });
+    ok(r.status === 409 && /已存在/.test(r.json.message), "POST /cards ID 重复 → 409");
+    r = await call("POST", "/dsh-memory-ours/cards", { name: "  ", text: "" });
+    ok(r.status === 400, "POST /cards 空名字 → 400");
+    r = await call("POST", "/dsh-memory-ours/cards", { name: "别名撞车", aliases: ["翻译"], text: "" });
+    ok(r.status === 409 && /别名/.test(r.json.message), "POST /cards 别名被占 → 409");
+    r = await call("PUT", "/dsh-memory-ours/cards", { id: "ops", name: "运营", text: "你是运营。v2\n" });
+    ok(r.status === 200 && r.json.cards.find((c) => c.id === "ops").name === "运营"
+       && r.json.cards.find((c) => c.id === "ops").text === "你是运营。v2\n"
+       && await readFile(join(eroot, "cards", "ops.md"), "utf8") === "你是运营。v2\n", "PUT /cards 改显示名+正文");
+    ok((await reg3.mem_entries_index.execute({}, { agent: { session: { id: "session-aaaa", header: { cwd: "E:\\x" } } } })).scope === "ops"
+       && prompts4["ours:persona"].text({ agent: { session: { id: "session-aaaa", header: { cwd: "E:\\x" } } } }) === "你是运营。v2\n", "改显示名后旧绑定（别名 B站运营）仍解析到 ops，人设用新正文");
+    r = await call("GET", "/dsh-memory-ours/preview?card=ops");
+    ok(r.status === 200 && r.json.ok === true && r.json.cardId === "ops" && r.json.injectPersona === true
+       && r.json.persona.text === "你是运营。v2\n" && r.json.persona.chars === r.json.persona.text.length
+       && r.json.core.enabled === false && r.json.core.scope === "ops"
+       && r.json.assembled === "你是运营。v2\n" && r.json.chars === r.json.assembled.length, "GET /preview 返回已保存的人设正文与字数（core 未开时不带 core）");
+    r = await call("GET", "/dsh-memory-ours/preview?card=none");
+    ok(r.status === 200 && r.json.cardId === null && r.json.persona.chars === 0 && r.json.core.scope === "global" && r.json.chars === 0, "GET /preview card=none → 无人设，core scope 回落 defaultScope");
+    r = await call("GET", "/dsh-memory-ours/preview?card=B站运营");
+    ok(r.status === 200 && r.json.cardId === "ops", "GET /preview 接受别名");
+    r = await call("GET", "/dsh-memory-ours/preview?card=nope");
+    ok(r.status === 400, "GET /preview 不存在的卡 → 400");
+    r = await call("PUT", "/dsh-memory-ours/cards", { id: "ops", name: "技术支持" });
+    ok(r.status === 409, "PUT /cards 改名撞别的卡 → 409");
+    r = await call("PUT", "/dsh-memory-ours/cards", { id: "ops", aliases: "技术支持" });
+    ok(r.status === 409, "PUT /cards 别名撞别的卡 → 409");
+    r = await call("PUT", "/dsh-memory-ours/cards", { id: "ops", aliases: "运营" });
+    ok(r.status === 400, "PUT /cards 别名等于显示名 → 400");
+    r = await call("PUT", "/dsh-memory-ours/cards", { id: "nope", name: "x" });
+    ok(r.status === 404, "PUT /cards 不存在的卡 → 404");
+    r = await call("POST", "/dsh-memory-ours/bindings", { kind: "session", key: "session-bbbb", card: "翻译员" });
+    ok(r.status === 200 && r.json.bindings.sessions["session-bbbb"] === "translator", "POST /bindings 会话绑定别名 → 存成 card id");
+    r = await call("POST", "/dsh-memory-ours/bindings", { kind: "session", key: "session-bbbb", card: "" });
+    ok(r.status === 200 && !("session-bbbb" in r.json.bindings.sessions), "POST /bindings card 为空 → 解除绑定");
+    r = await call("POST", "/dsh-memory-ours/bindings", { kind: "session", key: "session-cccc", card: "none" });
+    ok(r.status === 200 && r.json.bindings.sessions["session-cccc"] === "none", "POST /bindings 支持显式 none");
+    r = await call("POST", "/dsh-memory-ours/bindings", { kind: "workspace", key: "e:\\proj\\", card: "tech" });
+    ok(r.status === 200 && Object.keys(r.json.bindings.workspaces).length === 1 && r.json.bindings.workspaces["E:\\proj"] === "tech", "POST /bindings 工作区路径归一后改已有键，不另起一条");
+    r = await call("POST", "/dsh-memory-ours/bindings", { kind: "workspace", key: "E:\\proj", card: "" });
+    ok(r.status === 200 && Object.keys(r.json.bindings.workspaces).length === 0, "POST /bindings 工作区 card 为空 → 删键");
+    r = await call("POST", "/dsh-memory-ours/bindings", { kind: "session", key: "session-dddd", card: "nope" });
+    ok(r.status === 400, "POST /bindings 不存在的卡 → 400");
+    r = await call("POST", "/dsh-memory-ours/bindings", { kind: "bogus", key: "k", card: "" });
+    ok(r.status === 400, "POST /bindings kind 不合法 → 400");
+    r = await call("DELETE", "/dsh-memory-ours/cards?id=translator");
+    ok(r.status === 200 && !r.json.cards.some((c) => c.id === "translator")
+       && !existsSync(join(eroot, "cards", "translator.md"))
+       && !("session-bbbb" in r.json.bindings.sessions), "DELETE /cards 删卡+正文+指向它的绑定");
+    r = await call("DELETE", "/dsh-memory-ours/cards?id=translator");
+    ok(r.status === 404, "DELETE /cards 已删 → 404");
+    r = await call("DELETE", "/dsh-memory-ours/cards?id=ops");
+    ok(r.status === 200 && !("session-aaaa" in r.json.bindings.sessions) && existsSync(join(eroot, "ops", "entries.jsonl"))
+       && reg3.mem_entries_index !== undefined, "删卡保留条目目录（记忆不丢），别名匹配的会话绑定也被清掉");
+    r = await call("GET", "/dsh-memory-ours/nope");
+    ok(r.status === 404 && r.json.ok === false, "未知路径 → 404 JSON");
+    r = await call("POST", "/dsh-memory-ours/cards", undefined, "{bad");
+    ok(r.status === 400, "坏 JSON 请求体 → 400");
+    r = await call("POST", "/dsh-memory-ours/cards", undefined, "x".repeat(2_000_100));
+    ok(r.status === 413, "超大请求体 → 413");
+    // 没有 cards.json 的实例：/state 报 registry:false；写操作 409
+    const froot = join(tmp, "cards-http-fresh");
+    await mkdir(froot, { recursive: true });
+    let spec5 = null;
+    const p5 = await import("data:text/javascript;base64," + Buffer.from(runtime).toString("base64"));
+    p5.apply({ tools: { register() {} }, systemPrompt: { context() {}, section() {} }, on() {}, webServer: { register(s) { spec5 = s; return () => {}; } } }, { baseDir: froot });
+    let done5; const fin5 = new Promise((rr) => { done5 = rr; });
+    const req5 = new EventEmitter(); req5.method = "POST"; req5.url = "/dsh-memory-ours/cards"; req5.destroy = () => {};
+    const res5 = { statusCode: 200, setHeader() {}, end(s) { this.body = s; done5(); } };
+    const run5 = Promise.resolve(spec5.handler(req5, res5));
+    req5.emit("data", Buffer.from(JSON.stringify({ name: "x" }))); req5.emit("end");
+    await run5; await fin5;
+    ok(res5.statusCode === 409, "未迁移实例 POST /cards → 409");
+  }
 } finally {
   await rm(tmp, { recursive: true, force: true });
 }
