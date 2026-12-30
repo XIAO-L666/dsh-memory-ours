@@ -12,6 +12,7 @@
 - `package.json`：`exports["./client"]`、`dsh.client.platform="web"`、`files` 加入 `client.js`。
 - `GET /dsh-memory-ours/preview?card=<id|别名|none>`：按已保存内容预览「人设正文 + mem:core」及字数；管理页编辑器底部有「预览注入文本」。
 - 自测新增第 11 节（假 `webServer` 捕获 prefix spec，假 req/res 走完全部 API、预览与错误分支）；总计 171 条断言全过。
+- 修复（2026-12-31）：`PUT /cards` 遇到与显示名相同的别名不再 400——静默丢弃并落盘自愈（旧迁移脚本写过 `aliases:[name]`）；界面保存时同样先过滤。管理页拿不到当前会话 id 时，顶部状态 chip 仍显示「找不到绑定的会话 / 默认 scope global」降级字样（仅文案不准，不影响注入/保存）。
 
 ## 0.2.1 — 2026-12-30
 
