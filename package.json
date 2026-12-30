@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory-ours",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "MIT",
   "type": "module",
   "description": "Structured, review-gated long-term memory for DeepSeek Harness: propose/confirm entries, BM25+RRF retrieval, hint/auto injection, and an index-first core prompt section.",
